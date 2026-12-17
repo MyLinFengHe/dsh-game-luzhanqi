@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Engineer Commander",
+    "description": "Single-player Luzhanqi flip chess: reveal to choose sides, capture, clear mines, and take the flag. Uses a built-in heuristic AI by default and can play with a model already configured in DSH. Includes AI-girl portraits and four board backgrounds.",
+    "detail": "docs/DETAIL.md"
+  }
+}

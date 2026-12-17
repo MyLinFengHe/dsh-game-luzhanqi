@@ -1,0 +1,51 @@
+{
+  "name": "dsh-game-luzhanqi",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "工兵司令团：军棋陆战棋翻棋，单机人机对战；内置启发式 AI，可选 DSH 已配置的模型走棋，含 AI 娘角色库与多套棋盘背景。",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "src",
+    "assets",
+    "build.mjs",
+    "tests",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MyLinFengHe/dsh-game-luzhanqi.git"
+  },
+  "homepage": "https://github.com/MyLinFengHe/dsh-game-luzhanqi#readme",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "luzhanqi",
+    "junqi",
+    "game"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

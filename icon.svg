@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#33513f"/>
+      <stop offset="1" stop-color="#15231b"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fffaf0"/>
+      <stop offset="1" stop-color="#ead9b8"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="54" fill="url(#bg)"/>
+  <g transform="rotate(-7 128 132)">
+    <rect x="62" y="48" width="132" height="172" rx="14" fill="url(#paper)" stroke="#b3261e" stroke-width="6"/>
+    <rect x="75" y="61" width="106" height="146" rx="8" fill="none" stroke="#b3261e" stroke-width="3" opacity="0.5"/>
+    <text x="128" y="148" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'SimSun', serif" font-size="62" font-weight="700" fill="#b3261e">令</text>
+    <text x="128" y="190" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'SimSun', serif" font-size="20" fill="#8a3a30">工兵司令团</text>
+  </g>
+  <path d="M186 44v62" stroke="#e8dcc2" stroke-width="5" stroke-linecap="round"/>
+  <path d="M186 44l32 12-32 14z" fill="#c53a2c"/>
+</svg>
