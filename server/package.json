@@ -1,0 +1,11 @@
+{
+  "name": "dsh-game-luzhanqi-online-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Online room server for the dsh-game-luzhanqi DSH plugin (zero npm dependencies).",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test test/hub.test.mjs test/integration.test.mjs"
+  }
+}

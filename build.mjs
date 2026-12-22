@@ -32,6 +32,7 @@ const body = [
   assetsCode,
   strip(read('src/engine.js')),
   strip(read('src/ai.js')),
+  strip(read('src/online.js')),
   strip(read('src/ui.js')),
 ].join('\n\n');
 

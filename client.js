@@ -439,6 +439,413 @@ function scoreAction(state, action, aiColor, enemyFlag, threatened) {
 }
 
 
+/* 联机客户端：创建/加入房间、WebSocket 连接、自动重连。
+ * 本模块全部是浏览器端代码；权威对局状态只保存在联机服务器上。
+ */
+
+const ONLINE_SESSION_KEY = 'gbs.online.v1';
+const ONLINE_SERVER_KEY = 'gbs.online.serverUrl.v1';
+// 默认联机服务器：阿里云 ECS 47.86.42.152 的 80 端口（Docker 映射到容器 8080）；可在联机大厅修改。
+const DEFAULT_ONLINE_SERVER = 'ws://47.86.42.152';
+
+/** 把用户填写的 ws://host[:port] / http://host[:port] 规整成 HTTP 与 WebSocket 地址。 */
+function onlineUrls(input) {
+  let s = String(input == null ? '' : input).trim() || DEFAULT_ONLINE_SERVER;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'ws://' + s;
+  let u;
+  try { u = new URL(s); } catch (_err) { return null; }
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(u.protocol)) return null;
+  if (!u.host) return null;
+  const secure = u.protocol === 'wss:' || u.protocol === 'https:';
+  return {
+    httpBase: (secure ? 'https' : 'http') + '://' + u.host,
+    wsUrl: (secure ? 'wss' : 'ws') + '://' + u.host + '/ws',
+    secure,
+  };
+}
+
+function loadOnlineServerUrl() {
+  try { return window.localStorage.getItem(ONLINE_SERVER_KEY) || DEFAULT_ONLINE_SERVER; } catch (_err) { return DEFAULT_ONLINE_SERVER; }
+}
+
+function saveOnlineServerUrl(url) {
+  try { window.localStorage.setItem(ONLINE_SERVER_KEY, String(url || DEFAULT_ONLINE_SERVER).trim() || DEFAULT_ONLINE_SERVER); } catch (_err) { /* ignore */ }
+}
+
+function normalizeOnlineRoom(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const role = raw.role === 'spectator' ? 'spectator' : (raw.role === 'player' ? 'player' : null);
+  if (!role) return null;
+  const seat = role === 'player' ? (raw.seat === 'A' || raw.seat === 'B' ? raw.seat : null) : null;
+  if (role === 'player' && !seat) return null;
+  if (typeof raw.serverUrl !== 'string' || typeof raw.code !== 'string' || typeof raw.token !== 'string') return null;
+  if (!raw.serverUrl || !raw.code || !raw.token) return null;
+  return {
+    serverUrl: raw.serverUrl,
+    roomId: typeof raw.roomId === 'string' ? raw.roomId : '',
+    code: raw.code,
+    role,
+    seat,
+    token: raw.token,
+    nickname: typeof raw.nickname === 'string' ? raw.nickname : '',
+  };
+}
+
+function loadSavedOnlineSession() {
+  try {
+    const raw = window.localStorage.getItem(ONLINE_SESSION_KEY);
+    if (!raw) return null;
+    return normalizeOnlineRoom(JSON.parse(raw));
+  } catch (_err) { return null; }
+}
+
+function saveOnlineSession(room) {
+  try {
+    const clean = normalizeOnlineRoom(room);
+    if (clean) window.localStorage.setItem(ONLINE_SESSION_KEY, JSON.stringify(clean));
+    else window.localStorage.removeItem(ONLINE_SESSION_KEY);
+  } catch (_err) { /* ignore */ }
+}
+
+function clearOnlineSession() {
+  try { window.localStorage.removeItem(ONLINE_SESSION_KEY); } catch (_err) { /* ignore */ }
+}
+
+async function onlinePostJson(url, body) {
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    });
+  } catch (_err) {
+    throw new Error('无法连接联机服务器（请检查服务器地址、网络或防火墙端口）');
+  }
+  let data = null;
+  try { data = await res.json(); } catch (_err) { /* ignore */ }
+  if (!res.ok) {
+    const err = new Error((data && data.error && data.error.message) || ('联机服务器返回 HTTP ' + res.status));
+    err.code = data && data.error && data.error.code;
+    throw err;
+  }
+  if (!data || typeof data !== 'object') throw new Error('联机服务器返回了无法识别的数据');
+  return data;
+}
+
+class OnlineClient {
+  constructor(onEvent) {
+    this.onEvent = typeof onEvent === 'function' ? onEvent : () => {};
+    this.room = null;
+    this.ws = null;
+    this.version = 0;
+    this.authenticated = false;
+    this.leaving = false;
+    this.reconnectAttempt = 0;
+    this.reconnectTimer = null;
+    this.reqSeq = 1;
+  }
+
+  emit(evt) {
+    try { this.onEvent(evt); } catch (_err) { /* ignore */ }
+  }
+
+  async createRoom(serverInput, nickname) {
+    const urls = onlineUrls(serverInput);
+    if (!urls) throw new Error('联机服务器地址格式不正确');
+    const data = await onlinePostJson(urls.httpBase + '/api/rooms', { nickname: nickname || '' });
+    const room = normalizeOnlineRoom({
+      serverUrl: String(serverInput == null ? '' : serverInput).trim() || DEFAULT_ONLINE_SERVER,
+      roomId: data.roomId, code: data.code, role: data.role, seat: data.seat, token: data.token, nickname: data.nickname,
+    });
+    if (!room) throw new Error('创建房间的返回数据不完整');
+    this.startRoom(room);
+    return room;
+  }
+
+  async joinRoom(serverInput, code, nickname) {
+    const urls = onlineUrls(serverInput);
+    if (!urls) throw new Error('联机服务器地址格式不正确');
+    const normalized = String(code == null ? '' : code).trim().toUpperCase();
+    if (!normalized) throw new Error('请输入房间码');
+    const data = await onlinePostJson(urls.httpBase + '/api/rooms/join', { code: normalized, nickname: nickname || '' });
+    const room = normalizeOnlineRoom({
+      serverUrl: String(serverInput == null ? '' : serverInput).trim() || DEFAULT_ONLINE_SERVER,
+      roomId: data.roomId, code: data.code, role: data.role, seat: data.seat, token: data.token, nickname: data.nickname,
+    });
+    if (!room) throw new Error('加入房间的返回数据不完整');
+    this.startRoom(room);
+    return room;
+  }
+
+  /** 用本机保存的房间凭证重新连接（刷新页面后也适用）。 */
+  resumeSaved() {
+    const saved = loadSavedOnlineSession();
+    if (!saved) return null;
+    this.startRoom(saved);
+    return saved;
+  }
+
+  startRoom(room) {
+    this.stopSocket();
+    this.room = normalizeOnlineRoom(room);
+    this.leaving = false;
+    this.reconnectAttempt = 0;
+    this.authenticated = false;
+    this.version = 0;
+    this.reqSeq = 1;
+    if (!this.room) return;
+    saveOnlineSession(this.room);
+    this.emit({ type: 'connection', status: 'connecting' });
+    this.openSocket();
+  }
+
+  openSocket() {
+    if (!this.room || this.leaving) return;
+    const urls = onlineUrls(this.room.serverUrl);
+    if (!urls) {
+      this.emit({ type: 'error', code: 'BAD_SERVER_URL', message: '联机服务器地址格式不正确' });
+      return;
+    }
+    let ws;
+    try {
+      ws = new WebSocket(urls.wsUrl);
+    } catch (_err) {
+      this.scheduleReconnect();
+      return;
+    }
+    this.ws = ws;
+    this.authenticated = false;
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
+      try { ws.send(JSON.stringify({ type: 'auth', token: this.room.token })); } catch (_err) { /* close handler reconnects */ }
+    };
+    ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
+      let msg;
+      try { msg = JSON.parse(String(ev.data)); } catch (_err) { return; }
+      if (msg && typeof msg === 'object') this.handleMessage(msg);
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.authenticated = false;
+      if (!this.leaving) this.scheduleReconnect();
+    };
+    ws.onerror = () => { /* onclose follows */ };
+  }
+
+  stopSocket() {
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    const ws = this.ws;
+    this.ws = null;
+    this.authenticated = false;
+    if (ws) {
+      try {
+        ws.onopen = null; ws.onmessage = null; ws.onclose = null; ws.onerror = null;
+        ws.close(1000, 'leave');
+      } catch (_err) { /* ignore */ }
+    }
+  }
+
+  handleMessage(msg) {
+    if (msg.type === 'welcome') {
+      this.authenticated = true;
+      this.reconnectAttempt = 0;
+      if (typeof msg.version === 'number') this.version = msg.version;
+      this.emit(msg);
+      this.emit({ type: 'connection', status: 'open' });
+      return;
+    }
+    if (msg.type === 'state') {
+      if (typeof msg.version === 'number') this.version = msg.version;
+      this.emit(msg);
+      return;
+    }
+    if (msg.type === 'error' && ['TOKEN_INVALID', 'ROOM_NOT_FOUND', 'REPLACED', 'ROOM_EXPIRED', 'SPECTATOR_GONE'].includes(msg.code)) {
+      this.leaving = true;
+      this.emit(msg);
+      this.emit({ type: 'connection', status: 'closed' });
+      return;
+    }
+    this.emit(msg);
+  }
+
+  scheduleReconnect() {
+    if (this.leaving || !this.room) return;
+    if (this.reconnectTimer) return;
+    const delay = Math.min(15000, 1000 * Math.pow(2, Math.min(this.reconnectAttempt, 4)));
+    this.reconnectAttempt += 1;
+    this.emit({ type: 'connection', status: 'reconnecting', delay });
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.leaving && this.room) this.openSocket();
+    }, delay);
+  }
+
+  send(msg) {
+    if (!this.ws || this.ws.readyState !== 1 || !this.authenticated) {
+      this.emit({ type: 'error', code: 'NOT_CONNECTED', message: '尚未连接到联机服务器' });
+      return false;
+    }
+    try {
+      this.ws.send(JSON.stringify(msg));
+      return true;
+    } catch (_err) {
+      this.emit({ type: 'error', code: 'SEND_FAILED', message: '发送失败，请检查网络连接' });
+      return false;
+    }
+  }
+
+  action(action) {
+    return this.send({ type: 'action', reqId: 'c' + (this.reqSeq++), expectedVersion: this.version, action });
+  }
+
+  resign() {
+    return this.send({ type: 'resign' });
+  }
+
+  rematch() {
+    return this.send({ type: 'rematch' });
+  }
+
+  leave() {
+    this.leaving = true;
+    this.stopSocket();
+    this.room = null;
+    this.version = 0;
+    clearOnlineSession();
+    this.emit({ type: 'connection', status: 'closed' });
+  }
+}
+
+function emptyOnlineState() {
+  return {
+    room: null,
+    connection: 'idle',
+    status: null,
+    version: 0,
+    view: null,
+    presence: { A: false, B: false, spectators: 0, rematch: { A: false, B: false } },
+    rematch: { A: false, B: false },
+    error: '',
+  };
+}
+
+function reduceOnlineEvent(prev, evt) {
+  if (!evt || typeof evt !== 'object') return prev;
+  switch (evt.type) {
+    case 'connection': {
+      const next = { ...prev, connection: evt.status || prev.connection };
+      if (evt.status === 'reconnecting') next.error = '';
+      return next;
+    }
+    case 'welcome':
+      return {
+        ...prev,
+        connection: 'open',
+        error: '',
+        status: (typeof evt.status === 'string' ? evt.status : prev.status) || prev.status,
+        version: typeof evt.version === 'number' ? evt.version : prev.version,
+        view: evt.view === undefined ? prev.view : evt.view,
+        presence: evt.presence && typeof evt.presence === 'object' ? evt.presence : prev.presence,
+        rematch: evt.rematch && typeof evt.rematch === 'object' ? evt.rematch : prev.rematch,
+      };
+    case 'state':
+      return {
+        ...prev,
+        status: (typeof evt.status === 'string' ? evt.status : prev.status) || prev.status,
+        version: typeof evt.version === 'number' ? evt.version : prev.version,
+        view: evt.view === undefined ? prev.view : evt.view,
+        rematch: evt.rematch && typeof evt.rematch === 'object' ? evt.rematch : prev.rematch,
+      };
+    case 'presence':
+      return {
+        ...prev,
+        presence: evt.presence && typeof evt.presence === 'object' ? evt.presence : prev.presence,
+        rematch: evt.rematch && typeof evt.rematch === 'object' ? evt.rematch : prev.rematch,
+        status: (typeof evt.status === 'string' ? evt.status : prev.status) || prev.status,
+      };
+    case 'error':
+      return { ...prev, error: (evt.message || evt.code || '联机服务出错') };
+    default:
+      return prev;
+  }
+}
+
+/** 把服务器公开视图（服务器座位 A/B）映射成 UI 现有使用的本地视角（left=我，right=对手）。 */
+function mapOnlineView(view, room) {
+  const seat = room && room.role === 'player' ? room.seat : null;
+  const isPlayer = !!seat;
+  const sideOfSeat = (s) => (s === 'A' ? 'player' : 'ai');
+  const mySide = isPlayer ? 'player' : 'ai';
+  const otherSide = 'other';
+  const localForEventSide = (evSide) => {
+    const actorSeat = evSide === 'player' ? 'A' : 'B';
+    if (!isPlayer) return evSide; // spectators: keep A=player, B=ai for a neutral read
+    return actorSeat === seat ? 'player' : 'ai';
+  };
+  const board = (view.board || []).map((p) => {
+    if (!p) return null;
+    if (p.revealed) return { type: p.type, color: p.color, revealed: true };
+    return { revealed: false };
+  });
+  const events = (view.events || []).map((ev) => ({ ...ev, side: localForEventSide(ev.side) }));
+  const myColor = isPlayer ? ((view.colors && view.colors[seat]) || null) : ((view.colors && view.colors.A) || null);
+  const otherColor = isPlayer ? ((view.colors && view.colors[seat === 'A' ? 'B' : 'A']) || null) : ((view.colors && view.colors.B) || null);
+  let turn;
+  if (!isPlayer) turn = 'ai'; // spectators can never click
+  else turn = view.turnSeat === seat ? 'player' : 'ai';
+  let winner = null;
+  if (isPlayer && view.winner) winner = view.winner === seat ? 'player' : 'ai';
+  else if (!isPlayer && view.winner) winner = view.winner === 'A' ? 'player' : 'ai';
+  return {
+    board,
+    turn,
+    playerColor: myColor,
+    aiColor: otherColor,
+    over: !!view.over,
+    winner,
+    ply: view.ply || 0,
+    events,
+    // flags used by the UI for clarity
+    _online: true,
+    _myColor: isPlayer ? myColor : null,
+  };
+}
+
+/** 联机事件的一条中文描述（用于“上一步”和状态栏）。 */
+function describeOnlineEvent(view, ev, mySeat) {
+  if (!view || !ev) return '';
+  const seatName = (seat) => {
+    if (mySeat) return seat === mySeat ? '你' : '对手';
+    return seat === 'A' ? '玩家A' : '玩家B';
+  };
+  if (ev.type === 'flip') {
+    const actor = ev.side === 'player' ? 'A' : 'B';
+    const color = ev.piece && ev.piece.color === 'red' ? '红方' : '黑方';
+    const text = seatName(actor) + '翻开了' + color + '「' + pieceLabel(ev.piece && ev.piece.type) + '」';
+    if (view.ply === 1) return text + (mySeat === actor ? ('，你的阵营是' + color) : ('，' + (mySeat ? '对手' : seatName(actor)) + '的阵营是' + color));
+    return text;
+  }
+  if (ev.type === 'move') {
+    const actor = ev.side === 'player' ? 'A' : 'B';
+    const who = seatName(actor);
+    const a = pieceLabel(ev.attacker && ev.attacker.type);
+    if (!ev.defender) return who + '的「' + a + '」走了一步';
+    const dSeat = ev.defender.color === (view.colors && view.colors.A) ? 'A' : 'B';
+    const dWho = seatName(dSeat);
+    const d = pieceLabel(ev.defender.type);
+    if (ev.combat === 'attacker-wins') return who + '的「' + a + '」吃掉了' + dWho + '的「' + d + '」';
+    if (ev.combat === 'defender-wins') return who + '的「' + a + '」撞上' + dWho + '的「' + d + '」，被吃掉了';
+    if (ev.combat === 'trade') return who + '的「' + a + '」与' + dWho + '的「' + d + '」同归于尽';
+    if (ev.combat === 'flag') return who + '的「' + a + '」夺得' + dWho + '的军旗！';
+    return who + '的「' + a + '」移动了';
+  }
+  return '';
+}
+
+
 /* 工兵司令团 · Web UI（React.createElement，无 JSX） */
 
 const h = React.createElement;
@@ -937,6 +1344,20 @@ const CSS = `
 .gbs-model-desc { font-size: 10.5px; color: var(--dsw-alias-label-secondary, #6b7280); word-break: break-word; }
 .gbs-model-actions { display: flex; gap: 6px; margin-top: 10px; }
 .gbs-ai-warn { font-size: 11px; line-height: 1.5; color: var(--dsw-alias-state-warning-primary, #b45309); margin-top: 6px; word-break: break-word; }
+.gbs-btn:disabled { opacity: .55; cursor: default; }
+.gbs-online-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: clamp(12px, 5vh, 42px) 12px; }
+.gbs-online-card { width: min(100%, 560px); box-sizing: border-box; background: var(--dsw-alias-card-fill, #fff); color: var(--dsw-alias-label-primary, #1f2328); border: 1px solid var(--dsw-alias-border-secondary, rgba(127,127,127,.25)); border-radius: 16px; padding: 20px 22px; box-shadow: 0 14px 40px rgba(0,0,0,.18); display: flex; flex-direction: column; gap: 6px; }
+.gbs-online-title { margin: 0 0 4px; font-size: 18px; font-weight: 650; }
+.gbs-field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--dsw-alias-label-secondary, #6b7280); margin-top: 6px; }
+.gbs-input { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-secondary, rgba(127,127,127,.35)); background: transparent; color: inherit; font-family: inherit; font-size: 13px; outline: none; }
+.gbs-input:focus { border-color: var(--dsw-alias-state-business-primary, #4176e6); box-shadow: 0 0 0 2px rgba(65,118,230,.2); }
+.gbs-online-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
+.gbs-online-actions .gbs-btn { padding: 8px 16px; font-size: 13px; }
+.gbs-online-sep { margin: 12px 0 4px; font-size: 11px; color: var(--dsw-alias-label-secondary, #6b7280); }
+.gbs-online-join { display: flex; gap: 8px; align-items: center; }
+.gbs-online-join .gbs-input { flex: 1 1 auto; min-width: 0; text-transform: uppercase; letter-spacing: .08em; }
+.gbs-online-error { margin: 8px 0 2px; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.5; word-break: break-word; color: var(--dsw-alias-state-warning-primary, #b45309); background: rgba(180, 83, 9, .08); border: 1px solid rgba(180, 83, 9, .22); }
+.gbs-room-code { font-family: 'Consolas', 'Courier New', monospace; font-size: 34px; font-weight: 700; letter-spacing: .16em; text-align: center; margin: 12px 0 6px; padding: 8px 10px; border-radius: 10px; background: rgba(127,127,127,.08); user-select: all; }
 @keyframes gbs-pop { 0% { transform: scale(.9); opacity: .4; } 100% { transform: scale(1); opacity: 1; } }
 @media (max-width: 900px) {
   .gbs-main { flex-direction: column; gap: 8px; align-items: stretch; }
@@ -1173,14 +1594,42 @@ function GamePage() {
   const [aiNotice, setAiNotice] = React.useState('');
   const [cell, setCell] = React.useState(initialCell);
   const frameRef = React.useRef(null);
+  const [mode, setMode] = React.useState('solo');
+  const [online, setOnline] = React.useState(emptyOnlineState);
+  const [lobbyServer, setLobbyServer] = React.useState(loadOnlineServerUrl);
+  const [lobbyNick, setLobbyNick] = React.useState('');
+  const [lobbyCode, setLobbyCode] = React.useState('');
+  const [lobbyBusy, setLobbyBusy] = React.useState(false);
+  const [lobbyError, setLobbyError] = React.useState('');
+  const onlineClientRef = React.useRef(null);
+  const soloGameRef = React.useRef(null);
+  if (!onlineClientRef.current) {
+    onlineClientRef.current = new OnlineClient((evt) => {
+      setOnline((prev) => reduceOnlineEvent(prev, evt));
+    });
+  }
 
-  React.useEffect(() => { saveGame(game); }, [game]);
+  React.useEffect(() => { if (mode === 'solo') saveGame(game); }, [game, mode]);
   React.useEffect(() => { saveRoles(roles); }, [roles]);
   React.useEffect(() => { saveBoardTheme(boardTheme); }, [boardTheme]);
   React.useEffect(() => { saveAiModel(aiModel); }, [aiModel]);
 
+  React.useEffect(() => () => {
+    const client = onlineClientRef.current;
+    if (client) {
+      client.onEvent = () => {};
+      client.leave();
+    }
+  }, []);
+
   React.useEffect(() => {
-    if (game.over || game.turn !== 'ai') return undefined;
+    if (mode !== 'online' || !online.room || !online.view) return;
+    setGame(mapOnlineView(online.view, online.room));
+    setSelected(-1);
+  }, [mode, online.room, online.view]);
+
+  React.useEffect(() => {
+    if (mode !== 'solo' || game.over || game.turn !== 'ai') return undefined;
     let cancelled = false;
     const timer = setTimeout(async () => {
       let action = null;
@@ -1204,7 +1653,7 @@ function GamePage() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [game, aiModel]);
+  }, [game, aiModel, mode]);
 
   // 量出棋盘区域的可用宽度/高度，把棋盘缩放成一屏放得下
   React.useEffect(() => {
@@ -1246,7 +1695,16 @@ function GamePage() {
     return new Set(legalTargets(game, selected));
   }, [game, selected]);
 
-  const bubbles = React.useMemo(() => computeBubbles(game), [game]);
+  const bubbles = React.useMemo(() => {
+    const base = (mode === 'online' && (!online.room || online.room.role !== 'player'))
+      ? { player: '', ai: '' }
+      : computeBubbles(game);
+    if (mode === 'online' && online.room && online.room.role === 'player' && online.view && !online.view.over) {
+      const otherSeat = online.room.seat === 'A' ? 'B' : 'A';
+      if (online.presence && online.presence[otherSeat] === false) return { ...base, ai: '对手已掉线，等待重连…' };
+    }
+    return base;
+  }, [game, mode, online.room, online.view, online.presence]);
 
   function newGame() {
     setSelected(-1);
@@ -1254,7 +1712,115 @@ function GamePage() {
     setGame(createGame((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0));
   }
 
+  function enterOnline() {
+    if (mode === 'online') return;
+    soloGameRef.current = game;
+    setOnline(emptyOnlineState());
+    setLobbyError('');
+    setShowModels(false);
+    setShowRoles(false);
+    setSelected(-1);
+    setMode('online');
+  }
+
+  function exitOnline() {
+    const client = onlineClientRef.current;
+    if (client) client.leave();
+    const back = soloGameRef.current;
+    soloGameRef.current = null;
+    setOnline(emptyOnlineState());
+    setLobbyError('');
+    setMode('solo');
+    setSelected(-1);
+    if (back) setGame(back);
+  }
+
+  function leaveRoomToLobby() {
+    const client = onlineClientRef.current;
+    if (client) client.leave();
+    setOnline(emptyOnlineState());
+    setLobbyError('');
+    setSelected(-1);
+  }
+
+  function resumeOnlineRoom() {
+    const client = onlineClientRef.current;
+    if (!client) return;
+    const saved = client.resumeSaved();
+    if (!saved) { setLobbyError('没有可以继续的房间'); return; }
+    setLobbyError('');
+    setOnline((prev) => ({ ...prev, room: saved, error: '' }));
+  }
+
+  async function handleCreateRoom() {
+    const client = onlineClientRef.current;
+    if (!client || lobbyBusy) return;
+    setLobbyBusy(true);
+    setLobbyError('');
+    try {
+      const room = await client.createRoom(lobbyServer, lobbyNick);
+      saveOnlineServerUrl(lobbyServer);
+      setOnline((prev) => ({ ...prev, room, error: '' }));
+    } catch (err) {
+      setLobbyError((err && err.message) || '创建房间失败');
+    } finally {
+      setLobbyBusy(false);
+    }
+  }
+
+  async function handleJoinRoom() {
+    const client = onlineClientRef.current;
+    if (!client || lobbyBusy) return;
+    setLobbyBusy(true);
+    setLobbyError('');
+    try {
+      const room = await client.joinRoom(lobbyServer, lobbyCode, lobbyNick);
+      saveOnlineServerUrl(lobbyServer);
+      setOnline((prev) => ({ ...prev, room, error: '' }));
+    } catch (err) {
+      setLobbyError((err && err.message) || '加入房间失败');
+    } finally {
+      setLobbyBusy(false);
+    }
+  }
+
+  function handleOnlineCell(index) {
+    const client = onlineClientRef.current;
+    const room = online.room;
+    const view = online.view;
+    if (!client || !room || !view || room.role !== 'player') return;
+    if (online.connection !== 'open' || online.status !== 'playing' || view.over) return;
+    if (view.turnSeat !== room.seat) return;
+    if (selected >= 0 && targets.has(index)) {
+      client.action({ type: 'move', from: selected, to: index });
+      setSelected(-1);
+      return;
+    }
+    const p = view.board[index];
+    if (!p) { setSelected(-1); return; }
+    if (!p.revealed) {
+      client.action({ type: 'flip', index });
+      setSelected(-1);
+      return;
+    }
+    const myColor = view.colors && view.colors[room.seat];
+    if (!myColor || p.color !== myColor) { setSelected(-1); return; }
+    if (p.type === 'dilei' || p.type === 'junqi') { setSelected(-1); return; }
+    setSelected(selected === index ? -1 : index);
+  }
+
+  function resignOnline() {
+    const client = onlineClientRef.current;
+    if (client && online.room && online.room.role === 'player' && online.status === 'playing' && online.view && !online.view.over) client.resign();
+  }
+
+  function rematchOnline() {
+    const client = onlineClientRef.current;
+    if (client && online.room && online.room.role === 'player' && online.status === 'finished') client.rematch();
+  }
+
   function handleCell(index) {
+    if (mode === 'online') { handleOnlineCell(index); return; }
     if (game.over || game.turn !== 'player') return;
     if (selected >= 0 && targets.has(index)) {
       setSelected(-1);
@@ -1322,16 +1888,48 @@ function GamePage() {
     setShowModels(false);
   }
 
+  const onlineRoom = online.room;
+  const onlineRole = onlineRoom ? onlineRoom.role : null;
+  const onlineSeat = onlineRoom && onlineRole === 'player' ? onlineRoom.seat : null;
+  const otherSeat = onlineSeat === 'A' ? 'B' : (onlineSeat === 'B' ? 'A' : null);
+
   let status;
-  if (game.over) status = game.winner === 'player' ? '🎉 你赢了！' : game.winner === 'ai' ? 'AI 赢了，再来一局吧' : '和棋';
+  if (mode === 'online') {
+    if (online.connection === 'reconnecting') status = '连接断开，正在重连…';
+    else if (online.connection === 'connecting' || online.connection === 'idle') status = '正在连接联机房间…';
+    else if (online.connection === 'closed') status = online.error || '联机连接已断开';
+    else if (online.status === 'finished') {
+      if (onlineRole === 'spectator') status = '对局结束：' + (online.view && online.view.winner ? ((online.view.winner === 'A' ? '玩家A' : '玩家B') + ' 获胜') : '和棋');
+      else if (online.view && online.view.winner === onlineSeat) status = '🎉 你赢了！';
+      else if (online.view && online.view.winner) status = '对手赢了，再来一局吧';
+      else status = '和棋';
+    } else if (onlineRole === 'spectator') {
+      const turnName = online.view && online.view.turnSeat === 'A' ? '玩家A' : '玩家B';
+      status = '观战中：轮到 ' + turnName + ' 走棋';
+    } else if (online.presence && otherSeat && online.presence[otherSeat] === false) {
+      status = '对手已掉线，等待重连…';
+    } else if (online.view && online.view.turnSeat === onlineSeat) {
+      if (online.view.colors && online.view.colors[onlineSeat] == null) status = '你是先手：翻开任意一枚暗棋，它的颜色就是你的阵营';
+      else if (selected >= 0 && game.board[selected] && game.board[selected].type) status = `已选中「${pieceLabel(game.board[selected].type)}」，点击绿色高亮格走棋`;
+      else status = '轮到你：翻一枚暗棋，或移动自己的棋子';
+    } else status = '等待对手走棋…';
+  } else if (game.over) status = game.winner === 'player' ? '🎉 你赢了！' : game.winner === 'ai' ? 'AI 赢了，再来一局吧' : '和棋';
   else if (game.turn === 'player') {
     if (game.playerColor === null) status = '先手：翻开任意一枚暗棋，它的颜色就是你的阵营';
     else if (selected >= 0) status = `已选中「${pieceLabel(game.board[selected].type)}」，点击绿色高亮格移动`;
     else status = '轮到你：翻一枚暗棋，或移动自己的棋子';
   } else status = 'AI 思考中…';
 
-  const messages = (game.events || []).map((ev) => describeEvent(game, ev)).filter(Boolean);
-  const lastMessage = messages.join(' ');
+  let lastMessage;
+  if (mode === 'online') {
+    const view = online.view;
+    lastMessage = view
+      ? (view.events || []).map((ev) => describeOnlineEvent(view, ev, onlineRole === 'player' ? onlineSeat : null)).filter(Boolean).join(' ')
+      : '';
+  } else {
+    const messages = (game.events || []).map((ev) => describeEvent(game, ev)).filter(Boolean);
+    lastMessage = messages.join(' ');
+  }
 
   const hidden = game.board.reduce((n, p) => n + (p && !p.revealed ? 1 : 0), 0);
 
@@ -1340,7 +1938,8 @@ function GamePage() {
     const isSelected = selected === i;
     const isOwn = p && p.revealed && game.playerColor !== null && p.color === game.playerColor;
     const movableOwn = isOwn && p.type !== 'dilei' && p.type !== 'junqi';
-    const canClick = !game.over && game.turn === 'player' && (isTarget || (p && !p.revealed) || movableOwn);
+    const onlineCanAct = mode !== 'online' || (online.connection === 'open' && onlineRole === 'player' && online.status === 'playing');
+    const canClick = !game.over && game.turn === 'player' && onlineCanAct && (isTarget || (p && !p.revealed) || movableOwn);
     const cls = 'gbs-cell' + (canClick ? ' gbs-clickable' : '') + (isSelected ? ' gbs-selected' : '') + (isTarget ? ' gbs-target' : '');
     let aria;
     if (p) {
@@ -1365,8 +1964,28 @@ function GamePage() {
     }, kids);
   });
 
-  const playerColorText = game.playerColor ? (game.playerColor === 'red' ? '红方' : '黑方') : '未定（首翻决定）';
-  const aiColorText = game.aiColor ? (game.aiColor === 'red' ? '红方' : '黑方') : '未定';
+  const colorName = (c) => (c === 'red' ? '红方' : c === 'black' ? '黑方' : '未定');
+  let playerColorText;
+  let aiColorText;
+  if (mode === 'online') {
+    if (online.view) {
+      if (onlineRole === 'player') {
+        playerColorText = colorName(online.view.colors && online.view.colors[onlineSeat]);
+        aiColorText = colorName(online.view.colors && online.view.colors[otherSeat]);
+      } else {
+        playerColorText = colorName(online.view.colors && online.view.colors.A);
+        aiColorText = colorName(online.view.colors && online.view.colors.B);
+      }
+    } else {
+      playerColorText = '未定（首翻决定）';
+      aiColorText = '未定';
+    }
+  } else {
+    playerColorText = game.playerColor ? (game.playerColor === 'red' ? '红方' : '黑方') : '未定（首翻决定）';
+    aiColorText = game.aiColor ? (game.aiColor === 'red' ? '红方' : '黑方') : '未定';
+  }
+  const youLabel = mode === 'online' ? (onlineRole === 'player' ? '你的阵营' : '玩家 A') : '你的阵营';
+  const oppLabel = mode === 'online' ? (onlineRole === 'player' ? '对手阵营' : '玩家 B') : 'AI 阵营';
 
   const rowH = Math.max(1, Math.round(cell * ROW_STEP / UNIT));
   const band = Math.round(cell * ROW_BAND / UNIT);
@@ -1399,18 +2018,86 @@ function GamePage() {
   }
 
   function roleLine(side) {
+    const prefix = side === 'player'
+      ? (mode === 'online' ? (onlineRole === 'player' ? '你 · ' : '玩家A · ') : '你 · ')
+      : (mode === 'online' ? (onlineRole === 'player' ? '对手 · ' : '玩家B · ') : 'AI · ');
     return h('div', { className: 'gbs-role-line' },
       h('span', { className: 'gbs-role-mini' }, h('img', { src: roleImage(roles[side]), alt: '' })),
-      h('span', null, (side === 'player' ? '你 · ' : 'AI · ') + roleLabelOf(roles[side])));
+      h('span', null, prefix + roleLabelOf(roles[side])));
   }
+
+  function onlineConnLabel() {
+    if (online.connection === 'open') return '已连接';
+    if (online.connection === 'reconnecting') return '连接断开，正在重连…';
+    if (online.connection === 'closed') return '连接已断开';
+    if (online.connection === 'connecting') return '正在连接…';
+    return '未连接';
+  }
+
+  function renderOnlineLobby() {
+    const saved = loadSavedOnlineSession();
+    return h('div', { className: 'gbs-page' },
+      h('style', null, CSS),
+      h('div', { className: 'gbs-inner' },
+        h('header', { className: 'gbs-header' },
+          h('h1', { className: 'gbs-title' }, '工兵司令团', h('span', { className: 'gbs-subtitle' }, '联机对战 · 2 人下棋 + 2 人观战')),
+          h('div', { className: 'gbs-actions' },
+            h('button', { className: 'gbs-btn', type: 'button', onClick: exitOnline }, '返回单机'))),
+        h('div', { className: 'gbs-online-wrap' },
+          h('div', { className: 'gbs-online-card' },
+            h('h2', { className: 'gbs-online-title' }, '联机对战'),
+            h('div', { className: 'gbs-tips' }, '房主先手：先翻开的棋子颜色决定房主阵营，另一位玩家执另一色。房间最多 2 人下棋 + 2 人观战。'),
+            h('label', { className: 'gbs-field' }, h('span', null, '联机服务器地址'),
+              h('input', { className: 'gbs-input', type: 'text', value: lobbyServer, spellCheck: false, onChange: (e) => setLobbyServer(e.target.value), placeholder: 'ws://47.86.42.152 或 wss://你的域名' })),
+            h('label', { className: 'gbs-field' }, h('span', null, '昵称（可选，最多 16 字）'),
+              h('input', { className: 'gbs-input', type: 'text', value: lobbyNick, maxLength: 16, onChange: (e) => setLobbyNick(e.target.value), placeholder: '你的昵称' })),
+            lobbyError ? h('div', { className: 'gbs-online-error' }, lobbyError) : null,
+            h('div', { className: 'gbs-online-actions' },
+              h('button', { className: 'gbs-btn gbs-btn-primary', type: 'button', disabled: lobbyBusy, onClick: handleCreateRoom }, lobbyBusy ? '处理中…' : '创建房间')),
+            h('div', { className: 'gbs-online-sep' }, '或加入朋友的房间'),
+            h('div', { className: 'gbs-online-join' },
+              h('input', { className: 'gbs-input', type: 'text', value: lobbyCode, maxLength: 8, spellCheck: false, onChange: (e) => setLobbyCode(e.target.value.toUpperCase()), placeholder: '输入 6 位房间码' }),
+              h('button', { className: 'gbs-btn', type: 'button', disabled: lobbyBusy, onClick: handleJoinRoom }, '加入房间')),
+            saved ? h('button', { className: 'gbs-btn gbs-btn-block', type: 'button', onClick: resumeOnlineRoom }, '继续上次房间 ' + saved.code + '（' + (saved.role === 'player' ? '玩家 ' + saved.seat : '观战') + '）') : null,
+            h('div', { className: 'gbs-tips' }, '前两位加入的是下棋玩家，之后加入的自动成为观战者（最多 2 位）。观战者看不到暗棋，也不能操作。')))));
+  }
+
+  function renderOnlineWaiting() {
+    const room = onlineRoom;
+    const seatText = room.role === 'player' ? ('玩家 ' + room.seat) : '观战';
+    return h('div', { className: 'gbs-page' },
+      h('style', null, CSS),
+      h('div', { className: 'gbs-inner' },
+        h('header', { className: 'gbs-header' },
+          h('h1', { className: 'gbs-title' }, '工兵司令团', h('span', { className: 'gbs-subtitle' }, '联机对战 · 等待中')),
+          h('div', { className: 'gbs-actions' },
+            h('button', { className: 'gbs-btn', type: 'button', onClick: leaveRoomToLobby }, '返回大厅'),
+            h('button', { className: 'gbs-btn', type: 'button', onClick: exitOnline }, '返回单机'))),
+        h('div', { className: 'gbs-online-wrap' },
+          h('div', { className: 'gbs-online-card' },
+            h('h2', { className: 'gbs-online-title' }, room.role === 'player' && room.seat === 'A' ? '房间已创建，等待对手' : '正在进入房间'),
+            h('div', { className: 'gbs-room-code' }, room.code),
+            h('div', { className: 'gbs-tips' }, '把上面的房间码发给朋友，让他在「联机对战」里输入房间码加入；第二位玩家加入后对局立即开始。观战者也可以凭房间码进入观战（最多 2 位）。'),
+            h('div', { className: 'gbs-msg' }, '连接：' + onlineConnLabel() + ' · 身份：' + seatText + ' · 对手：' + (online.presence && online.presence.B ? '已加入' : '等待加入…') + ' · 观战：' + (online.presence ? online.presence.spectators : 0) + '/2'),
+            (online.error || lobbyError) ? h('div', { className: 'gbs-online-error' }, online.error || lobbyError) : null,
+            onlineRole === 'player' && room.seat === 'A' ? h('div', { className: 'gbs-tips' }, '提示：对手加入后本页会自动进入棋盘，无需刷新。') : null,
+            h('div', { className: 'gbs-online-actions' },
+              h('button', { className: 'gbs-btn', type: 'button', onClick: leaveRoomToLobby }, '返回大厅'))))));
+  }
+
+  if (mode === 'online' && !onlineRoom) return renderOnlineLobby();
+  if (mode === 'online' && onlineRoom && !online.view) return renderOnlineWaiting();
 
   return h('div', { className: 'gbs-page' },
     h('style', null, CSS),
     h('div', { className: 'gbs-inner' },
       h('header', { className: 'gbs-header' },
-        h('h1', { className: 'gbs-title' }, '工兵司令团', h('span', { className: 'gbs-subtitle' }, '军棋陆战棋 · 翻棋 · 人机对战')),
+        h('h1', { className: 'gbs-title' }, '工兵司令团', h('span', { className: 'gbs-subtitle' }, mode === 'online' ? '联机对战 · 2 人下棋 / 2 人观战' : '军棋陆战棋 · 翻棋 · 人机对战')),
         h('div', { className: 'gbs-actions' },
-          h('button', { className: 'gbs-btn gbs-btn-primary', type: 'button', onClick: newGame }, '新对局'),
+          mode === 'solo'
+            ? h('button', { className: 'gbs-btn gbs-btn-primary', type: 'button', onClick: newGame }, '新对局')
+            : h('button', { className: 'gbs-btn', type: 'button', onClick: exitOnline }, '返回单机'),
+          mode === 'solo' ? h('button', { className: 'gbs-btn', type: 'button', onClick: enterOnline }, '联机对战') : null,
           h('button', { className: 'gbs-btn', type: 'button', onClick: () => setShowRules(true) }, '规则说明'))),
       h('div', { className: 'gbs-status' },
         h('span', { className: game.over ? 'gbs-result' : 'gbs-turn' }, status),
@@ -1430,8 +2117,8 @@ function GamePage() {
         h('aside', { className: 'gbs-side' },
           h('div', { className: 'gbs-card' },
             h('div', { className: 'gbs-card-title' }, '对局'),
-            h('div', { className: 'gbs-kv' }, h('span', null, '你的阵营'), h('strong', null, playerColorText)),
-            h('div', { className: 'gbs-kv' }, h('span', null, 'AI 阵营'), h('strong', null, aiColorText)),
+            h('div', { className: 'gbs-kv' }, h('span', null, youLabel), h('strong', null, playerColorText)),
+            h('div', { className: 'gbs-kv' }, h('span', null, oppLabel), h('strong', null, aiColorText)),
             h('div', { className: 'gbs-kv' }, h('span', null, '未翻暗棋'), h('strong', null, hidden + ' 枚')),
             h('div', { className: 'gbs-kv' }, h('span', null, '回合数'), h('strong', null, String(game.ply)))),
           h('div', { className: 'gbs-card' },
@@ -1442,13 +2129,29 @@ function GamePage() {
             roleLine('player'),
             roleLine('ai'),
             h('button', { className: 'gbs-btn gbs-btn-block', type: 'button', onClick: openLibrary }, '打开角色库')),
-          h('div', { className: 'gbs-card' },
-            h('div', { className: 'gbs-card-title' }, 'AI 引擎'),
-            h('div', { className: 'gbs-msg' }, aiModel ? (aiModel.providerName + ' · ' + aiModel.name) : '内置启发式（不调用模型）'),
-            h('div', { className: 'gbs-tips' },
-              aiModel ? '轮到 AI 时由该模型挑选合法走法；调用失败会自动退回内置策略。' : '目前不调用模型，离线可玩；可在「选择 AI 模型」里改用 DSH 中已有的模型。'),
-            aiNotice ? h('div', { className: 'gbs-ai-warn' }, aiNotice) : null,
-            h('button', { className: 'gbs-btn gbs-btn-block', type: 'button', onClick: openModelPicker }, '选择 AI 模型')),
+          mode === 'online'
+            ? h('div', { className: 'gbs-card' },
+              h('div', { className: 'gbs-card-title' }, '联机房间'),
+              h('div', { className: 'gbs-kv' }, h('span', null, '房间码'), h('strong', null, onlineRoom.code)),
+              h('div', { className: 'gbs-kv' }, h('span', null, '身份'), h('strong', null, onlineRole === 'player' ? ('玩家 ' + onlineSeat) : '观战者')),
+              h('div', { className: 'gbs-kv' }, h('span', null, '连接'), h('strong', null, onlineConnLabel())),
+              h('div', { className: 'gbs-kv' }, h('span', null, '对手'), h('strong', null, otherSeat && online.presence ? (online.presence[otherSeat] ? '在线' : '掉线') : '—')),
+              h('div', { className: 'gbs-kv' }, h('span', null, '观战'), h('strong', null, (online.presence ? online.presence.spectators : 0) + '/2')),
+              online.error ? h('div', { className: 'gbs-ai-warn' }, online.error) : null,
+              (onlineRole === 'player' && online.status === 'playing' && online.view && !online.view.over)
+                ? h('button', { className: 'gbs-btn gbs-btn-block', type: 'button', onClick: resignOnline }, '认输')
+                : null,
+              (onlineRole === 'player' && online.status === 'finished')
+                ? h('button', { className: 'gbs-btn gbs-btn-primary gbs-btn-block', type: 'button', onClick: rematchOnline, disabled: !!(online.rematch && online.rematch[onlineSeat]) }, (online.rematch && online.rematch[onlineSeat]) ? '等待对手确认再来一局…' : '再来一局')
+                : null,
+              h('button', { className: 'gbs-btn gbs-btn-block', type: 'button', onClick: leaveRoomToLobby }, '离开房间'))
+            : h('div', { className: 'gbs-card' },
+              h('div', { className: 'gbs-card-title' }, 'AI 引擎'),
+              h('div', { className: 'gbs-msg' }, aiModel ? (aiModel.providerName + ' · ' + aiModel.name) : '内置启发式（不调用模型）'),
+              h('div', { className: 'gbs-tips' },
+                aiModel ? '轮到 AI 时由该模型挑选合法走法；调用失败会自动退回内置策略。' : '目前不调用模型，离线可玩；可在「选择 AI 模型」里改用 DSH 中已有的模型。'),
+              aiNotice ? h('div', { className: 'gbs-ai-warn' }, aiNotice) : null,
+              h('button', { className: 'gbs-btn gbs-btn-block', type: 'button', onClick: openModelPicker }, '选择 AI 模型')),
           h('div', { className: 'gbs-card' },
             h('div', { className: 'gbs-card-title' }, '棋盘背景'),
             h('div', { className: 'gbs-chip-row' }, BOARD_THEMES.map((theme) => h('button', {
@@ -1466,7 +2169,7 @@ function GamePage() {
             h('div', { className: 'gbs-card-title' }, '操作'),
             h('div', { className: 'gbs-tips' },
               '点击暗棋翻开；点击己方已翻开的棋子选中，绿色高亮格为可走位置；再次点击该子取消。')),
-          game.over ? h('button', { className: 'gbs-btn gbs-btn-primary gbs-btn-block', type: 'button', onClick: newGame }, '再来一局') : null)),
+          mode === 'solo' && game.over ? h('button', { className: 'gbs-btn gbs-btn-primary gbs-btn-block', type: 'button', onClick: newGame }, '再来一局') : null)),
     showRules ? h(RulesModal, { onClose: () => setShowRules(false) }) : null,
     showRoles ? h(RoleLibraryModal, {
       target: roleTarget,

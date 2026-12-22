@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { createOnlineServer } from '../server/index.js';
 
 function buildHarness(options = {}) {
   let modDef = null;
@@ -68,6 +69,8 @@ function buildHarness(options = {}) {
     clearTimeout(id) { const t = timers.get(id); if (t) t.cleared = true; },
   };
   if (options.fetch) sandbox.fetch = options.fetch;
+  if (options.WebSocket) sandbox.WebSocket = options.WebSocket;
+  if (options.URL) sandbox.URL = options.URL;
   vm.createContext(sandbox);
   const src = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
   vm.runInContext(src, sandbox, { filename: 'client.js' });
@@ -376,4 +379,120 @@ test('AI 模型调用失败时自动退回内置策略并提示', async () => {
   assert.ok(text.includes('AI 模型调用失败，已改用内置策略'), '显示失败提示');
   assert.ok(text.includes('模型调用失败：AUTH'), '提示包含失败原因');
   assert.ok(!text.includes('AI 思考中'), '仍用内置策略完成 AI 应手');
+});
+
+test('联机端到端：玩家 A/B 通过真实联机服务器走棋，观战者只读，暗棋保持隐藏', async () => {
+  assert.equal(typeof WebSocket, 'function', '需要 Node 22 的内置 WebSocket');
+  const app = createOnlineServer({});
+  const addr = await app.listen(0, '127.0.0.1');
+  const wsBase = `ws://127.0.0.1:${addr.port}`;
+  const makeHarness = () => buildHarness({ fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, URL: globalThis.URL });
+  const findButton = (t, label) => {
+    const found = [];
+    walk(t, (n) => { if (n.type === 'button' && textOf(n).includes(label)) found.push(n); });
+    return found[0];
+  };
+  const findInput = (t, placeholderPart) => {
+    const found = [];
+    walk(t, (n) => { if (n.type === 'input' && String(n.props.placeholder || '').includes(placeholderPart)) found.push(n); });
+    return found[0];
+  };
+  const setInput = (h, placeholderPart, value) => {
+    const input = findInput(h.render(), placeholderPart);
+    assert.ok(input, '找不到输入框：' + placeholderPart);
+    input.props.onChange({ target: { value } });
+    return h.render();
+  };
+  const click = (h, label) => {
+    const btn = findButton(h.render(), label);
+    assert.ok(btn, '找不到按钮：' + label);
+    btn.props.onClick();
+    return h.render();
+  };
+  const cellButtons = (t) => {
+    const out = [];
+    walk(t, (n) => { if (n.type === 'button' && String(n.props.className || '').includes('gbs-cell')) out.push(n); });
+    return out;
+  };
+  const hiddenCells = (t) => cellButtons(t).filter((b) => b.props['aria-label'] === '暗棋');
+  const waitFor = async (fn, label, ms = 8000) => {
+    const start = Date.now();
+    for (;;) {
+      const value = fn();
+      if (value) return value;
+      if (Date.now() - start > ms) throw new Error('等待超时：' + label);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  try {
+    // ---- A: create room ----
+    const ha = makeHarness();
+    let ta = ha.render();
+    assert.ok(textOf(ta).includes('联机对战'), '单机界面有联机入口');
+    ta = click(ha, '联机对战');
+    assert.ok(textOf(ta).includes('创建房间') && textOf(ta).includes('加入房间'), '应进入联机大厅');
+    setInput(ha, 'ws://', wsBase);
+    setInput(ha, '你的昵称', '甲');
+    click(ha, '创建房间');
+    const code = await waitFor(() => {
+      const t = ha.render();
+      let node = null;
+      walk(t, (n) => { if (!node && n.props && n.props.className === 'gbs-room-code') node = n; });
+      if (!node) return null;
+      const c = textOf(node).replace(/\s+/g, '').trim();
+      return c.length === 6 ? c : null;
+    }, 'A 创建房间并显示房间码');
+    await waitFor(() => textOf(ha.render()).includes('已连接'), 'A WebSocket 认证完成');
+    assert.ok(textOf(ha.render()).includes('正在等待对手') || textOf(ha.render()).includes('等待加入'), 'A 看到等待对手界面');
+
+    // ---- B: join with the room code ----
+    const hb = makeHarness();
+    hb.render();
+    click(hb, '联机对战');
+    setInput(hb, 'ws://', wsBase);
+    setInput(hb, '你的昵称', '乙');
+    setInput(hb, '输入 6 位房间码', code);
+    click(hb, '加入房间');
+    await waitFor(() => {
+      const txt = textOf(hb.render());
+      return txt.includes('等待对手走棋') || txt.includes('轮到你');
+    }, 'B 加入房间后进入棋盘');
+    await waitFor(() => {
+      const txt = textOf(ha.render());
+      return txt.includes('你是先手') && hiddenCells(ha.render()).length === 50;
+    }, 'A 收到开局状态并先手');
+
+    // ---- A flips first hidden cell -> turn B ----
+    hiddenCells(ha.render())[0].props.onClick();
+    ha.render();
+    await waitFor(() => textOf(ha.render()).includes('等待对手走棋'), 'A 翻牌后轮到 B');
+    await waitFor(() => textOf(hb.render()).includes('轮到你'), 'B 收到 A 的翻牌并轮到自己');
+    assert.equal(hiddenCells(ha.render()).length, 49);
+    assert.equal(hiddenCells(hb.render()).length, 49);
+
+    // ---- B flips -> turn A; both see the same public state ----
+    hiddenCells(hb.render())[0].props.onClick();
+    hb.render();
+    await waitFor(() => textOf(ha.render()).includes('轮到你'), 'A 收到 B 的翻牌并轮到自己');
+    await waitFor(() => hiddenCells(ha.render()).length === 48, 'A 的界面同步为 48 枚暗棋');
+    await waitFor(() => hiddenCells(hb.render()).length === 48, 'B 的界面同步为 48 枚暗棋');
+
+    // ---- C: joins as spectator (both seats taken) ----
+    const hc = makeHarness();
+    hc.render();
+    click(hc, '联机对战');
+    setInput(hc, 'ws://', wsBase);
+    setInput(hc, '输入 6 位房间码', code);
+    click(hc, '加入房间');
+    await waitFor(() => textOf(hc.render()).includes('观战中'), 'C 以观战者身份进入');
+    const tc = hc.render();
+    assert.ok(textOf(tc).includes('观战者'), 'C 的侧栏显示观战者');
+    assert.equal(cellButtons(tc).filter((b) => String(b.props.className || '').includes('gbs-clickable')).length, 0, '观战者不能操作');
+    assert.equal(hiddenCells(tc).length, 48, '观战者看到与玩家相同的公开局面');
+
+    await app.close();
+  } catch (err) {
+    try { await app.close(); } catch (_err) { /* ignore */ }
+    throw err;
+  }
 });
