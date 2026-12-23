@@ -5,7 +5,7 @@ WORKDIR /app
 # Build context is the repository root:
 #   docker build -f server/Dockerfile -t dsh-game-luzhanqi-online .
 COPY server/ ./server/
-COPY src/engine.js ./src/engine.js
+COPY src/engine.js src/ai.js src/luzhanqi.js src/xiangqi.js src/gomoku.js ./src/
 
 ENV NODE_ENV=production \
     PORT=8080 \

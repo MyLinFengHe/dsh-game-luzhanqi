@@ -1,11 +1,16 @@
 /* 工兵司令团 · Web UI（React.createElement，无 JSX） */
 
 const h = React.createElement;
-const SAVE_KEY = 'gbs.game.v1';
 const ROLE_KEY = 'gbs.roles.v1';
 const BOARD_THEME_KEY = 'gbs.board.v1';
 const AI_MODEL_KEY = 'gbs.aiModel.v1';
-const AI_SYSTEM_PROMPT = '你在替“工兵司令团”游戏的 AI 方走棋。这是一盘军棋翻棋（5 列 × 12 行）。请只根据已翻开的棋子和给出的合法动作选择一步，不要猜测暗棋。必须只从列出的编号里选一个，并且只输出 JSON：{"action": 编号}。不要输出解释、不要使用代码块。';
+const AI_SYSTEM_PROMPT = '你在替棋局游戏中的 AI 方走棋。请严格根据给出的棋盘信息和合法动作列表选择一个动作，不要猜测看不到的信息。必须只从列出的编号里选一个，并且只输出 JSON：{"action": 编号}。不要输出解释、不要使用代码块。';
+const GAME_ADAPTERS = { luzhanqi: LUZHANQI, xiangqi: XIANGQI, gomoku: GOMOKU };
+const GAME_ORDER = ['luzhanqi', 'xiangqi', 'gomoku'];
+const DEFAULT_GAME_ID = 'luzhanqi';
+const GAME_ID_KEY = 'gbs.gameId.v1';
+const gameSaveKey = (gameId) => 'gbs.game.v2.' + gameId;
+const LEGACY_SAVE_KEY = 'gbs.game.v1';
 
 // 棋盘在 SVG 里的几何：横向步距 100，纵向步距 58（棋盘比最初更宽），中线标牌带 44
 const UNIT = 100;
@@ -231,6 +236,21 @@ function saveAiModel(value) {
 function coordText(index) {
   return 'r' + rowOf(index) + 'c' + colOf(index);
 }
+function xqCoordText(index) { return 'r' + Math.floor(index / 9) + 'c' + (index % 9); }
+function gmCoordText(index) { return 'r' + Math.floor(index / 15) + 'c' + (index % 15); }
+function xiangqiPieceLabel(piece) {
+  if (!piece) return '';
+  return (piece.color === 'red' ? '红' : '黑') + (XQ_CHARS[piece.color] ? XQ_CHARS[piece.color][piece.type] : piece.type);
+}
+function xiangqiChar(piece) {
+  if (!piece) return '';
+  return XQ_CHARS[piece.color] ? (XQ_CHARS[piece.color][piece.type] || '') : '';
+}
+function gomokuCoord(index) {
+  const r = Math.floor(index / 15);
+  const c = index % 15;
+  return String.fromCharCode(65 + c) + (r + 1);
+}
 
 // 只把已翻开的信息写进提示词：暗棋只显示“暗棋”，不透露颜色/种类
 function buildAiPrompt(state, actions) {
@@ -274,6 +294,58 @@ function buildAiPrompt(state, actions) {
   return lines.join('\n');
 }
 
+function buildXiangqiAiPrompt(state, actions) {
+  const lines = [];
+  const myColor = state.aiColor === 'red' ? 'red' : 'black';
+  lines.push('这是中国象棋对局。你执' + (myColor === 'red' ? '红方' : '黑方') + '，现在轮到你走棋。棋盘 9 列 × 10 行（r0–r9 自上而下，c0–c8 自左向右）；上方是黑方，下方是红方，红方先手。');
+  lines.push('棋子记号：红方用 帅仕相马车炮兵，黑方用 将士象马车炮卒。空位用 · 表示。');
+  lines.push('当前棋盘：');
+  for (let r = 0; r < 10; r++) {
+    const parts = [];
+    for (let c = 0; c < 9; c++) {
+      const p = state.board[r * 9 + c];
+      parts.push(p ? xiangqiChar(p) : '·');
+    }
+    lines.push('r' + r + ' ' + parts.join(' '));
+  }
+  lines.push('走法：车横竖任意格；马走日且不能别马腿；炮走如车但吃子须隔一个炮架；相/象走田不过河、象眼不能被占；仕/士九宫内斜走；帅/将九宫内横竖一格且不能与对方将帅无遮挡照面；兵/卒向前一格，过河后可横走不能后退。不能走出让己方将帅被攻击的棋。');
+  lines.push('你的合法动作共 ' + actions.length + ' 个（只能选一个编号）：');
+  actions.forEach((a, idx) => {
+    const mover = state.board[a.from];
+    const target = state.board[a.to];
+    lines.push(idx + '. ' + xiangqiPieceLabel(mover) + ' ' + xqCoordText(a.from) + ' → ' + xqCoordText(a.to) + (target ? '，吃' + xiangqiPieceLabel(target) : ''));
+  });
+  lines.push('只输出合法 JSON，不要解释或代码块：{"action": 编号}');
+  return lines.join('\n');
+}
+
+function buildGomokuAiPrompt(state, actions) {
+  const lines = [];
+  const myColor = state.aiColor === 'white' ? 'white' : 'black';
+  lines.push('这是五子棋对局（15 路，无禁手，横竖斜先连五者胜）。你执' + (myColor === 'white' ? '白棋（○）' : '黑棋（●）') + '，现在轮到你落子。棋盘 15 列 × 15 行（r0–r14 自上而下，c0–c14 自左向右）。');
+  lines.push('当前棋盘（●=黑，○=白，·=空）：');
+  for (let r = 0; r < 15; r++) {
+    const parts = [];
+    for (let c = 0; c < 15; c++) {
+      const p = state.board[r * 15 + c];
+      parts.push(p ? (p.color === 'black' ? '●' : '○') : '·');
+    }
+    lines.push('r' + r + ' ' + parts.join(' '));
+  }
+  lines.push('你的合法落点共 ' + actions.length + ' 个（只能选一个编号；坐标为 列字母+行号，例如 A1 是左上角）：');
+  actions.forEach((a, idx) => {
+    lines.push(idx + '. ' + gomokuCoord(a.index) + ' (' + gmCoordText(a.index) + ')');
+  });
+  lines.push('只输出合法 JSON，不要解释或代码块：{"action": 编号}');
+  return lines.join('\n');
+}
+
+function buildAiPromptForGame(gameId, state, actions) {
+  if (gameId === 'xiangqi') return buildXiangqiAiPrompt(state, actions);
+  if (gameId === 'gomoku') return buildGomokuAiPrompt(state, actions);
+  return buildAiPrompt(state, actions);
+}
+
 function parseModelAction(text, count) {
   const s = String(text || '');
   let m = s.match(/"action"\s*:\s*"?(\d+)"?/i) || s.match(/\baction\b\s*[:=]\s*"?(\d+)"?/i);
@@ -286,8 +358,10 @@ function parseModelAction(text, count) {
   return Number.isInteger(n) && n >= 0 && n < count ? n : null;
 }
 
-async function requestModelAction(state, aiModel) {
-  const actions = legalActions(state, 'ai');
+async function requestModelAction(state, aiModel, gameId) {
+  const id = GAME_ADAPTERS[gameId] ? gameId : 'luzhanqi';
+  const adapter = GAME_ADAPTERS[id];
+  const actions = adapter.legalActions(state, 'ai');
   if (!actions.length) return null;
   const res = await fetch('/gongbing-siling/ai-move', {
     method: 'POST',
@@ -297,8 +371,8 @@ async function requestModelAction(state, aiModel) {
       provider: aiModel.provider,
       model: aiModel.model,
       system: AI_SYSTEM_PROMPT,
-      prompt: buildAiPrompt(state, actions),
-      maxTokens: 900,
+      prompt: buildAiPromptForGame(id, state, actions),
+      maxTokens: 1200,
     }),
   });
   if (!res.ok) {
@@ -510,6 +584,33 @@ const CSS = `
 .gbs-online-join .gbs-input { flex: 1 1 auto; min-width: 0; text-transform: uppercase; letter-spacing: .08em; }
 .gbs-online-error { margin: 8px 0 2px; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.5; word-break: break-word; color: var(--dsw-alias-state-warning-primary, #b45309); background: rgba(180, 83, 9, .08); border: 1px solid rgba(180, 83, 9, .22); }
 .gbs-room-code { font-family: 'Consolas', 'Courier New', monospace; font-size: 34px; font-weight: 700; letter-spacing: .16em; text-align: center; margin: 12px 0 6px; padding: 8px 10px; border-radius: 10px; background: rgba(127,127,127,.08); user-select: all; }
+.gbs-gametabs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 2px 0; flex: 0 0 auto; }
+.gbs-gametab { appearance: none; border: 1px solid var(--dsw-alias-border-secondary, rgba(127,127,127,.3)); background: var(--dsw-alias-card-fill, #fff); color: var(--dsw-alias-label-primary, #1f2328); border-radius: 999px; padding: 5px 14px; font-size: 12px; font-family: inherit; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
+.gbs-gametab:hover { border-color: var(--dsw-alias-state-business-primary, #4176e6); }
+.gbs-gametab-active { background: var(--dsw-alias-state-business-primary, #4176e6); border-color: transparent; color: #fff; font-weight: 600; }
+.gbs-gamepick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.gbs-gamepick-btn { appearance: none; border: 1px solid var(--dsw-alias-border-secondary, rgba(127,127,127,.3)); background: transparent; color: inherit; border-radius: 999px; padding: 5px 14px; font-size: 12px; font-family: inherit; cursor: pointer; }
+.gbs-gamepick-active { background: var(--dsw-alias-state-business-primary, #4176e6); border-color: transparent; color: #fff; font-weight: 600; }
+.gbs-board-xq, .gbs-board-gm { padding: 6px; }
+.gbs-xq, .gbs-gm { position: relative; margin: 0 auto; }
+.gbs-xq-svg, .gbs-gm-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.gbs-xq-line { stroke: rgba(58,45,34,.78); stroke-width: 2.2; }
+.gbs-xq-border { fill: none; stroke: rgba(58,45,34,.85); stroke-width: 4; }
+.gbs-xq-river { font-family: 'Microsoft YaHei', 'PingFang SC', 'SimSun', serif; font-size: 44px; fill: rgba(58,45,34,.5); font-weight: 600; letter-spacing: 8px; }
+.gbs-xq-cell, .gbs-gm-cell { position: absolute; transform: translate(-50%, -50%); display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; border: 0; background: transparent; appearance: none; cursor: default; z-index: 1; border-radius: 50%; font-family: 'Microsoft YaHei', 'PingFang SC', 'SimSun', serif; }
+.gbs-xq-clickable, .gbs-gm-clickable { cursor: pointer; }
+.gbs-xq-piece { box-sizing: border-box; display: flex; align-items: center; justify-content: center; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #fffdf5, #efe1c2); font-weight: 700; box-shadow: 0 2px 4px rgba(0,0,0,.32); border: 2px solid currentColor; line-height: 1; }
+.gbs-xq-red { color: #b3261e; }
+.gbs-xq-black { color: #1f2523; }
+.gbs-xq-selected .gbs-xq-piece { box-shadow: 0 0 0 4px rgba(212,160,23,.9), 0 2px 4px rgba(0,0,0,.32); }
+.gbs-xq-target .gbs-xq-piece { box-shadow: 0 0 0 4px rgba(46,125,50,.85), 0 2px 4px rgba(0,0,0,.32); }
+.gbs-xq-hint { border-radius: 50%; background: rgba(46,125,50,.8); box-shadow: 0 0 0 3px rgba(46,125,50,.25); }
+.gbs-gm-line { stroke: rgba(40,34,28,.72); stroke-width: 2; }
+.gbs-gm-border { fill: none; stroke: rgba(40,34,28,.82); stroke-width: 3; }
+.gbs-gm-star { fill: rgba(40,34,28,.8); }
+.gbs-gm-stone { box-sizing: border-box; display: block; border-radius: 50%; box-shadow: 0 2px 4px rgba(0,0,0,.4); }
+.gbs-gm-black { background: radial-gradient(circle at 35% 30%, #5a5a5a, #161616 65%, #000); }
+.gbs-gm-white { background: radial-gradient(circle at 35% 30%, #ffffff, #e7e1d3 70%, #c9c1b0); border: 1px solid rgba(0,0,0,.28); }
 @keyframes gbs-pop { 0% { transform: scale(.9); opacity: .4; } 100% { transform: scale(1); opacity: 1; } }
 @media (max-width: 900px) {
   .gbs-main { flex-direction: column; gap: 8px; align-items: stretch; }
@@ -524,17 +625,6 @@ const CSS = `
   .gbs-bubble { animation: none; }
 }
 `;
-
-const RULES = [
-  '棋盘：墨色双轨带枕木的是铁路，细线是公路。金色圆圈“行营”是安全区，其中的棋子不会被吃；赭色方条“大本营”本作按普通点处理。中线橙框“前线”可通行，墨绿圆圈“山界”不可通行。',
-  '开局 50 枚暗棋（双方各 25 子）随机扣放，行营为空。你先手，翻开的第一枚棋子的颜色就是你的阵营。',
-  '每回合二选一：翻开一枚暗棋，或移动一枚己方已翻开的棋子。',
-  '大小：司令＞军长＞师长＞旅长＞团长＞营长＞连长＞排长＞工兵；同级同归于尽。',
-  '炸弹与任何棋子同归于尽（包括军旗）。地雷不能动：工兵挖雷存活，炸弹同归于尽，其他棋子碰雷被吃。',
-  '军旗不能动：被对方任何棋子吃掉即输。地雷、军旗均不可移动。',
-  '走法：相邻点一步（行营可斜走一格）；铁路直线任意步；工兵在铁路上可以拐弯；都不能穿过棋子。',
-  '胜利：吃掉对方军旗，或对方无棋可走。',
-];
 
 function GameIcon({ size = 18 } = {}) {
   return h('svg', {
@@ -580,24 +670,149 @@ function describeEvent(state, ev) {
   return '';
 }
 
-function loadSavedGame() {
+function describeXiangqiEvent(state, ev, names) {
+  if (!ev || ev.type !== 'move') return '';
+  const n = names || { player: '你', ai: '对手' };
+  const who = n[ev.side] || '';
+  const other = n[ev.side === 'player' ? 'ai' : 'player'] || '';
+  const mover = ev.piece ? xiangqiChar(ev.piece) : '';
+  let text = who + '的「' + mover + '」从 ' + xqCoordText(ev.from) + ' 走到 ' + xqCoordText(ev.to);
+  if (ev.captured) text += '，吃掉了' + other + '的「' + xiangqiChar(ev.captured) + '」';
+  return text;
+}
+
+function describeGomokuEvent(state, ev, names) {
+  if (!ev || ev.type !== 'place') return '';
+  const n = names || { player: '你', ai: '对手' };
+  return (n[ev.side] || '') + '在 ' + gomokuCoord(ev.index) + ' 落下' + (ev.color === 'black' ? '黑子' : '白子');
+}
+
+function describeGameEvent(gameId, state, ev, names) {
+  if (gameId === 'xiangqi') return describeXiangqiEvent(state, ev, names);
+  if (gameId === 'gomoku') return describeGomokuEvent(state, ev, names);
+  return describeEvent(state, ev);
+}
+
+function computeGameBubbles(gameId, game) {
+  if (gameId === 'luzhanqi') return computeBubbles(game);
+  const out = { player: '', ai: '' };
+  if (!game) return out;
+  if (game.over) {
+    const seed = (game.ply || 0) * 17 + 3;
+    if (game.winner === 'player') {
+      out.player = linePick(LINES.win, seed);
+      out.ai = linePick(LINES.lose, seed + 5);
+    } else if (game.winner === 'ai') {
+      out.ai = linePick(LINES.win, seed);
+      out.player = linePick(LINES.lose, seed + 5);
+    } else {
+      out.player = '和棋，再来一局？';
+      out.ai = '和棋，棋逢对手。';
+    }
+    return out;
+  }
+  if (game.turn === 'ai') out.ai = '正在深度思考...';
+  for (const ev of game.events || []) {
+    const side = ev.side === 'player' || ev.side === 'ai' ? ev.side : null;
+    if (side && !out[side]) {
+      const text = describeGameEvent(gameId, game, ev);
+      if (text) out[side] = text;
+    }
+  }
+  return out;
+}
+
+/** 公开视角映射（象棋 / 五子棋是明棋；座位视角映射同工兵司令团的约定）。 */
+function mapPerfectInfoView(gameId, view, room) {
+  const seat = room && room.role === 'player' ? room.seat : null;
+  const isPlayer = !!seat;
+  const otherSeat = seat === 'A' ? 'B' : 'A';
+  const actorLocal = (evSide) => {
+    const actorSeat = evSide === 'player' ? 'A' : 'B';
+    if (!isPlayer) return evSide;
+    return actorSeat === seat ? 'player' : 'ai';
+  };
+  const board = (view.board || []).map((p) => {
+    if (!p) return null;
+    if (gameId === 'xiangqi') return { type: p.type, color: p.color };
+    if (gameId === 'gomoku') return { color: p.color };
+    return null;
+  });
+  const events = (view.events || []).map((ev) => ({ ...ev, side: actorLocal(ev.side) }));
+  const colors = view.colors || {};
+  const playerColor = isPlayer ? (colors[seat] || null) : (colors.A || null);
+  const aiColor = isPlayer ? (colors[otherSeat] || null) : (colors.B || null);
+  const turn = !isPlayer ? 'ai' : (view.turnSeat === seat ? 'player' : 'ai');
+  let winner = null;
+  if (view.winner) {
+    if (!isPlayer) winner = view.winner === 'A' ? 'player' : 'ai';
+    else winner = view.winner === seat ? 'player' : 'ai';
+  }
+  return { game: gameId, board, turn, playerColor, aiColor, over: !!view.over, winner, ply: view.ply || 0, events };
+}
+
+function mapOnlineViewForGame(gameId, view, room) {
+  if (gameId === 'xiangqi' || gameId === 'gomoku') return mapPerfectInfoView(gameId, view, room);
+  return mapOnlineView(view, room);
+}
+
+function loadGameId() {
   try {
-    const raw = window.localStorage.getItem(SAVE_KEY);
-    if (!raw) return null;
-    const data = JSON.parse(raw);
-    const g = data && data.v === 1 ? data.game : null;
-    if (!g || !Array.isArray(g.board) || g.board.length !== CELLS) return null;
-    if (typeof g.turn !== 'string' || typeof g.over !== 'boolean') return null;
-    if (g.board.some((p) => p !== null && (typeof p !== 'object' || !PIECE_INFO[p.type] || (p.color !== 'red' && p.color !== 'black') || typeof p.revealed !== 'boolean'))) return null;
-    if (!Array.isArray(g.events)) g.events = [];
-    return g;
+    const id = window.localStorage.getItem(GAME_ID_KEY);
+    return GAME_ADAPTERS[id] ? id : DEFAULT_GAME_ID;
+  } catch (_err) { return DEFAULT_GAME_ID; }
+}
+
+function saveGameId(gameId) {
+  try { window.localStorage.setItem(GAME_ID_KEY, GAME_ADAPTERS[gameId] ? gameId : DEFAULT_GAME_ID); } catch (_err) { /* ignore */ }
+}
+
+function validSavedGame(gameId, g) {
+  if (!g || typeof g !== 'object' || !Array.isArray(g.board)) return false;
+  if (!GAME_ADAPTERS[gameId]) return false;
+  if (gameId === 'luzhanqi') {
+    if (g.board.length !== CELLS) return false;
+    if (g.board.some((p) => p !== null && (typeof p !== 'object' || !PIECE_INFO[p.type] || (p.color !== 'red' && p.color !== 'black') || typeof p.revealed !== 'boolean'))) return false;
+  } else if (gameId === 'xiangqi') {
+    if (g.board.length !== 90) return false;
+    if (g.board.some((p) => p !== null && (typeof p !== 'object' || !p.type || (p.color !== 'red' && p.color !== 'black')))) return false;
+  } else if (gameId === 'gomoku') {
+    if (g.board.length !== 225) return false;
+    if (g.board.some((p) => p !== null && (typeof p !== 'object' || (p.color !== 'black' && p.color !== 'white')))) return false;
+  }
+  if (typeof g.turn !== 'string' || typeof g.over !== 'boolean') return false;
+  if (!Array.isArray(g.events)) g.events = [];
+  if (typeof g.ply !== 'number') g.ply = 0;
+  if (typeof g.winner === 'undefined') g.winner = null;
+  return true;
+}
+
+function loadSavedGameFor(gameId) {
+  try {
+    const raw = window.localStorage.getItem(gameSaveKey(gameId));
+    if (raw) {
+      const data = JSON.parse(raw);
+      const g = data && data.v === 2 ? data.game : null;
+      if (validSavedGame(gameId, g)) return g;
+    }
+    if (gameId === 'luzhanqi') {
+      const legacy = window.localStorage.getItem(LEGACY_SAVE_KEY);
+      if (legacy) {
+        const data = JSON.parse(legacy);
+        const g = data && data.v === 1 ? data.game : null;
+        if (validSavedGame('luzhanqi', g)) return g;
+      }
+    }
+    return null;
   } catch (_err) {
     return null;
   }
 }
 
-function saveGame(game) {
-  try { window.localStorage.setItem(SAVE_KEY, JSON.stringify({ v: 1, game })); } catch (_err) { /* ignore */ }
+function saveGameFor(gameId, game) {
+  try {
+    window.localStorage.setItem(gameSaveKey(gameId), JSON.stringify({ v: 2, game }));
+  } catch (_err) { /* ignore */ }
 }
 
 function BoardLines() {
@@ -607,6 +822,44 @@ function BoardLines() {
     preserveAspectRatio: 'none',
     'aria-hidden': true,
   }, BOARD_BACKGROUND);
+}
+
+function XiangqiBackLines() {
+  const kids = [];
+  kids.push(h('rect', { key: 'xq-border', x: 22, y: 22, width: 856, height: 956, rx: 6, className: 'gbs-xq-border' }));
+  for (let r = 0; r < 10; r++) {
+    kids.push(h('line', { key: 'xqh' + r, x1: 50, y1: 50 + r * 100, x2: 850, y2: 50 + r * 100, className: 'gbs-xq-line' }));
+  }
+  for (let c = 0; c < 9; c++) {
+    const x = 50 + c * 100;
+    if (c === 0 || c === 8) {
+      kids.push(h('line', { key: 'xqv' + c, x1: x, y1: 50, x2: x, y2: 950, className: 'gbs-xq-line' }));
+    } else {
+      kids.push(h('line', { key: 'xqvt' + c, x1: x, y1: 50, x2: x, y2: 450, className: 'gbs-xq-line' }));
+      kids.push(h('line', { key: 'xqvb' + c, x1: x, y1: 550, x2: x, y2: 950, className: 'gbs-xq-line' }));
+    }
+  }
+  kids.push(h('line', { key: 'xq-p1', x1: 350, y1: 50, x2: 550, y2: 250, className: 'gbs-xq-line' }));
+  kids.push(h('line', { key: 'xq-p2', x1: 550, y1: 50, x2: 350, y2: 250, className: 'gbs-xq-line' }));
+  kids.push(h('line', { key: 'xq-p3', x1: 350, y1: 750, x2: 550, y2: 950, className: 'gbs-xq-line' }));
+  kids.push(h('line', { key: 'xq-p4', x1: 550, y1: 750, x2: 350, y2: 950, className: 'gbs-xq-line' }));
+  kids.push(h('text', { key: 'xq-river-l', x: 238, y: 514, textAnchor: 'middle', className: 'gbs-xq-river' }, '楚 河'));
+  kids.push(h('text', { key: 'xq-river-r', x: 662, y: 514, textAnchor: 'middle', className: 'gbs-xq-river' }, '汉 界'));
+  return h('svg', { className: 'gbs-xq-svg', viewBox: '0 0 900 1000', preserveAspectRatio: 'none', 'aria-hidden': true }, kids);
+}
+
+function GomokuBackLines() {
+  const kids = [];
+  for (let i = 0; i < 15; i++) {
+    const p = 50 + i * 100;
+    kids.push(h('line', { key: 'gmh' + i, x1: 50, y1: p, x2: 1450, y2: p, className: 'gbs-gm-line' }));
+    kids.push(h('line', { key: 'gmv' + i, x1: p, y1: 50, x2: p, y2: 1450, className: 'gbs-gm-line' }));
+  }
+  kids.push(h('rect', { key: 'gm-border', x: 26, y: 26, width: 1448, height: 1448, rx: 8, className: 'gbs-gm-border' }));
+  for (const [r, c] of [[3, 3], [3, 11], [11, 3], [11, 11], [7, 7]]) {
+    kids.push(h('circle', { key: 'gms' + r + '-' + c, cx: 50 + c * 100, cy: 50 + r * 100, r: 13, className: 'gbs-gm-star' }));
+  }
+  return h('svg', { className: 'gbs-gm-svg', viewBox: '0 0 1500 1500', preserveAspectRatio: 'none', 'aria-hidden': true }, kids);
 }
 
 function initialCell() {
@@ -620,7 +873,8 @@ function initialCell() {
   return 48;
 }
 
-function RulesModal({ onClose }) {
+function RulesModal({ title, rules, onClose }) {
+  const list = Array.isArray(rules) && rules.length ? rules : LUZHANQI.rules;
   return h('div', {
     className: 'gbs-modal',
     role: 'dialog',
@@ -630,9 +884,9 @@ function RulesModal({ onClose }) {
   },
   h('div', { className: 'gbs-modal-card' },
     h('div', { className: 'gbs-modal-head' },
-      h('h2', null, '规则（本作采用）'),
+      h('h2', null, '规则 · ' + (title || '工兵司令团')),
       h('button', { className: 'gbs-btn', type: 'button', onClick: onClose }, '关闭')),
-    h('ul', { className: 'gbs-modal-list' }, RULES.map((r, i) => h('li', { key: i }, r)))));
+    h('ul', { className: 'gbs-modal-list' }, list.map((r, i) => h('li', { key: i }, r)))));
 }
 
 function RoleLibraryModal({ target, role, onTarget, onCharacter, onVariant, onClose }) {
@@ -733,7 +987,12 @@ function AiModelModal({ current, catalog, onPick, onRefresh, onClose }) {
 }
 
 function GamePage() {
-  const [game, setGame] = React.useState(() => loadSavedGame() || createGame((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0));
+  const [soloGameId, setSoloGameId] = React.useState(loadGameId);
+  const [game, setGame] = React.useState(() => {
+    const initialId = loadGameId();
+    const initialAdapter = GAME_ADAPTERS[initialId] || LUZHANQI;
+    return loadSavedGameFor(initialId) || initialAdapter.createGame((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0);
+  });
   const [selected, setSelected] = React.useState(-1);
   const [showRules, setShowRules] = React.useState(false);
   const [showRoles, setShowRoles] = React.useState(false);
@@ -753,15 +1012,18 @@ function GamePage() {
   const [lobbyCode, setLobbyCode] = React.useState('');
   const [lobbyBusy, setLobbyBusy] = React.useState(false);
   const [lobbyError, setLobbyError] = React.useState('');
+  const [lobbyGame, setLobbyGame] = React.useState(() => loadGameId());
   const onlineClientRef = React.useRef(null);
   const soloGameRef = React.useRef(null);
+  const effectiveGameId = (mode === 'online' && online.room && online.room.game && GAME_ADAPTERS[online.room.game]) ? online.room.game : (GAME_ADAPTERS[soloGameId] ? soloGameId : DEFAULT_GAME_ID);
+  const adapter = GAME_ADAPTERS[effectiveGameId] || LUZHANQI;
   if (!onlineClientRef.current) {
     onlineClientRef.current = new OnlineClient((evt) => {
       setOnline((prev) => reduceOnlineEvent(prev, evt));
     });
   }
 
-  React.useEffect(() => { if (mode === 'solo') saveGame(game); }, [game, mode]);
+  React.useEffect(() => { if (mode === 'solo') saveGameFor(soloGameId, game); }, [game, mode, soloGameId]);
   React.useEffect(() => { saveRoles(roles); }, [roles]);
   React.useEffect(() => { saveBoardTheme(boardTheme); }, [boardTheme]);
   React.useEffect(() => { saveAiModel(aiModel); }, [aiModel]);
@@ -776,48 +1038,54 @@ function GamePage() {
 
   React.useEffect(() => {
     if (mode !== 'online' || !online.room || !online.view) return;
-    setGame(mapOnlineView(online.view, online.room));
+    setGame(mapOnlineViewForGame(effectiveGameId, online.view, online.room));
     setSelected(-1);
   }, [mode, online.room, online.view]);
 
   React.useEffect(() => {
     if (mode !== 'solo' || game.over || game.turn !== 'ai') return undefined;
+    const soloId = soloGameId;
+    const soloAdapter = GAME_ADAPTERS[soloId] || LUZHANQI;
     let cancelled = false;
     const timer = setTimeout(async () => {
       let action = null;
       if (aiModel) {
         try {
-          action = await requestModelAction(game, aiModel);
+          action = await requestModelAction(game, aiModel, soloId);
           if (!cancelled) setAiNotice('');
         } catch (err) {
           if (!cancelled) setAiNotice('AI 模型调用失败，已改用内置策略' + (err && err.message ? '：' + err.message : ''));
         }
       }
       if (cancelled) return;
-      if (!action) action = chooseAiAction(game);
+      if (!action) action = soloAdapter.chooseAiAction(game);
       if (!action) return;
       setGame((cur) => {
         if (cur.over || cur.turn !== 'ai' || cur.ply !== game.ply) return cur;
-        return applyAction(cur, action);
+        try { return soloAdapter.applyAction(cur, action); } catch (_err) { return cur; }
       });
     }, 620);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [game, aiModel, mode]);
+  }, [game, aiModel, mode, soloGameId]);
 
   // 量出棋盘区域的可用宽度/高度，把棋盘缩放成一屏放得下
   React.useEffect(() => {
     const el = frameRef.current;
     if (!el) return undefined;
+    const gid = effectiveGameId;
     const measure = () => {
       const w = el.clientWidth;
       const h = el.clientHeight;
       if (!w || !h) return;
       const innerW = w - 22;
       const innerH = h - 22;
-      const next = Math.max(24, Math.floor(Math.min(innerW / COLS, (innerH * UNIT) / VIEW_H)));
+      let next;
+      if (gid === 'xiangqi') next = Math.max(18, Math.floor(Math.min(innerW / 9.4, innerH / 10.4)));
+      else if (gid === 'gomoku') next = Math.max(14, Math.floor(Math.min(innerW / 15.4, innerH / 15.4)));
+      else next = Math.max(24, Math.floor(Math.min(innerW / COLS, (innerH * UNIT) / VIEW_H)));
       setCell((prev) => (prev === next ? prev : next));
     };
     measure();
@@ -831,7 +1099,7 @@ function GamePage() {
       if (ro) ro.disconnect();
       window.removeEventListener('resize', measure);
     };
-  }, []);
+  }, [effectiveGameId]);
 
   React.useEffect(() => {
     if (!showRules && !showRoles && !showModels) return undefined;
@@ -843,31 +1111,56 @@ function GamePage() {
   }, [showRules, showRoles, showModels]);
 
   const targets = React.useMemo(() => {
-    if (selected < 0 || game.over || game.turn !== 'player' || game.playerColor === null) return new Set();
-    return new Set(legalTargets(game, selected));
-  }, [game, selected]);
+    if (selected < 0 || game.over || game.turn !== 'player') return new Set();
+    if (effectiveGameId === 'luzhanqi') {
+      if (game.playerColor === null) return new Set();
+      return new Set(legalTargets(game, selected));
+    }
+    if (effectiveGameId === 'xiangqi') {
+      try {
+        const acts = adapter.legalActions(game, 'player');
+        return new Set(acts.filter((a) => a.type === 'move' && a.from === selected).map((a) => a.to));
+      } catch (_err) { return new Set(); }
+    }
+    return new Set();
+  }, [game, selected, effectiveGameId]);
 
   const bubbles = React.useMemo(() => {
     const base = (mode === 'online' && (!online.room || online.room.role !== 'player'))
       ? { player: '', ai: '' }
-      : computeBubbles(game);
+      : computeGameBubbles(effectiveGameId, game);
     if (mode === 'online' && online.room && online.room.role === 'player' && online.view && !online.view.over) {
       const otherSeat = online.room.seat === 'A' ? 'B' : 'A';
       if (online.presence && online.presence[otherSeat] === false) return { ...base, ai: '对手已掉线，等待重连…' };
     }
     return base;
-  }, [game, mode, online.room, online.view, online.presence]);
+  }, [game, mode, online.room, online.view, online.presence, effectiveGameId]);
 
   function newGame() {
     setSelected(-1);
     setAiNotice('');
-    setGame(createGame((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0));
+    const soloAdapter = GAME_ADAPTERS[soloGameId] || LUZHANQI;
+    setGame(soloAdapter.createGame((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0));
+  }
+
+  function chooseSoloGame(nextId) {
+    if (mode !== 'solo' || nextId === soloGameId || !GAME_ADAPTERS[nextId]) return;
+    saveGameFor(soloGameId, game);
+    saveGameId(nextId);
+    setSoloGameId(nextId);
+    setLobbyGame(nextId);
+    const nextAdapter = GAME_ADAPTERS[nextId];
+    const saved = loadSavedGameFor(nextId);
+    setSelected(-1);
+    setAiNotice('');
+    setGame(saved || nextAdapter.createGame((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0));
   }
 
   function enterOnline() {
     if (mode === 'online') return;
     soloGameRef.current = game;
     setOnline(emptyOnlineState());
+    setLobbyGame(soloGameId);
     setLobbyError('');
     setShowModels(false);
     setShowRoles(false);
@@ -910,8 +1203,9 @@ function GamePage() {
     setLobbyBusy(true);
     setLobbyError('');
     try {
-      const room = await client.createRoom(lobbyServer, lobbyNick);
+      const room = await client.createRoom(lobbyServer, lobbyNick, GAME_ADAPTERS[lobbyGame] ? lobbyGame : DEFAULT_GAME_ID);
       saveOnlineServerUrl(lobbyServer);
+      if (room.game && GAME_ADAPTERS[room.game]) setLobbyGame(room.game);
       setOnline((prev) => ({ ...prev, room, error: '' }));
     } catch (err) {
       setLobbyError((err && err.message) || '创建房间失败');
@@ -928,6 +1222,7 @@ function GamePage() {
     try {
       const room = await client.joinRoom(lobbyServer, lobbyCode, lobbyNick);
       saveOnlineServerUrl(lobbyServer);
+      if (room.game && GAME_ADAPTERS[room.game]) setLobbyGame(room.game);
       setOnline((prev) => ({ ...prev, room, error: '' }));
     } catch (err) {
       setLobbyError((err && err.message) || '加入房间失败');
@@ -943,6 +1238,28 @@ function GamePage() {
     if (!client || !room || !view || room.role !== 'player') return;
     if (online.connection !== 'open' || online.status !== 'playing' || view.over) return;
     if (view.turnSeat !== room.seat) return;
+    const gid = effectiveGameId;
+    if (gid === 'gomoku') {
+      if (view.board[index]) { setSelected(-1); return; }
+      client.action({ type: 'place', index });
+      return;
+    }
+    if (gid === 'xiangqi') {
+      if (selected >= 0 && targets.has(index)) {
+        client.action({ type: 'move', from: selected, to: index });
+        setSelected(-1);
+        return;
+      }
+      const p = view.board[index];
+      if (!p) { setSelected(-1); return; }
+      const myColor = view.colors && view.colors[room.seat];
+      if (!myColor || p.color !== myColor) { setSelected(-1); return; }
+      let hasMove = false;
+      try { hasMove = adapter.legalActions(game, 'player').some((a) => a.type === 'move' && a.from === index); } catch (_err) { hasMove = false; }
+      if (!hasMove) { setSelected(-1); return; }
+      setSelected(selected === index ? -1 : index);
+      return;
+    }
     if (selected >= 0 && targets.has(index)) {
       client.action({ type: 'move', from: selected, to: index });
       setSelected(-1);
@@ -974,6 +1291,28 @@ function GamePage() {
   function handleCell(index) {
     if (mode === 'online') { handleOnlineCell(index); return; }
     if (game.over || game.turn !== 'player') return;
+    const gid = effectiveGameId;
+    if (gid === 'gomoku') {
+      if (game.board[index]) return;
+      setSelected(-1);
+      setGame(adapter.applyAction(game, { type: 'place', index }));
+      return;
+    }
+    if (gid === 'xiangqi') {
+      if (selected >= 0 && targets.has(index)) {
+        const from = selected;
+        setSelected(-1);
+        setGame(adapter.applyAction(game, { type: 'move', from, to: index }));
+        return;
+      }
+      const p = game.board[index];
+      if (!p || (game.playerColor && p.color !== game.playerColor)) { setSelected(-1); return; }
+      let hasMove = false;
+      try { hasMove = adapter.legalActions(game, 'player').some((a) => a.type === 'move' && a.from === index); } catch (_err) { hasMove = false; }
+      if (!hasMove) { setSelected(-1); return; }
+      setSelected(selected === index ? -1 : index);
+      return;
+    }
     if (selected >= 0 && targets.has(index)) {
       setSelected(-1);
       setGame(applyAction(game, { type: 'move', from: selected, to: index }));
@@ -1045,6 +1384,22 @@ function GamePage() {
   const onlineSeat = onlineRoom && onlineRole === 'player' ? onlineRoom.seat : null;
   const otherSeat = onlineSeat === 'A' ? 'B' : (onlineSeat === 'B' ? 'A' : null);
 
+  const onlineCanAct = mode !== 'online' || (online.connection === 'open' && onlineRole === 'player' && online.status === 'playing');
+  const isLz = effectiveGameId === 'luzhanqi';
+  const isXq = effectiveGameId === 'xiangqi';
+  const isGm = effectiveGameId === 'gomoku';
+  const selectedPiece = selected >= 0 ? game.board[selected] : null;
+  function selectionLabel(piece) {
+    if (!piece) return '';
+    if (isXq) return xiangqiChar(piece);
+    if (isLz) return pieceLabel(piece.type);
+    return '';
+  }
+  let turnPrompt;
+  if (isLz) turnPrompt = '轮到你：翻一枚暗棋，或移动自己的棋子';
+  else if (isXq) turnPrompt = '轮到你：点击己方棋子，再点绿色高亮格走棋';
+  else turnPrompt = '轮到你：点击空交叉点落子';
+
   let status;
   if (mode === 'online') {
     if (online.connection === 'reconnecting') status = '连接断开，正在重连…';
@@ -1061,36 +1416,37 @@ function GamePage() {
     } else if (online.presence && otherSeat && online.presence[otherSeat] === false) {
       status = '对手已掉线，等待重连…';
     } else if (online.view && online.view.turnSeat === onlineSeat) {
-      if (online.view.colors && online.view.colors[onlineSeat] == null) status = '你是先手：翻开任意一枚暗棋，它的颜色就是你的阵营';
-      else if (selected >= 0 && game.board[selected] && game.board[selected].type) status = `已选中「${pieceLabel(game.board[selected].type)}」，点击绿色高亮格走棋`;
-      else status = '轮到你：翻一枚暗棋，或移动自己的棋子';
+      if (isLz && online.view.colors && online.view.colors[onlineSeat] == null) status = '你是先手：翻开任意一枚暗棋，它的颜色就是你的阵营';
+      else if (selected >= 0 && selectedPiece) status = `已选中「${selectionLabel(selectedPiece)}」，点击绿色高亮格走棋`;
+      else status = turnPrompt;
     } else status = '等待对手走棋…';
-  } else if (game.over) status = game.winner === 'player' ? '🎉 你赢了！' : game.winner === 'ai' ? 'AI 赢了，再来一局吧' : '和棋';
+  } else if (game.over) status = game.winner === 'player' ? '🎉 你赢了！' : game.winner === 'ai' ? (isLz ? 'AI 赢了，再来一局吧' : '对手赢了，再来一局吧') : '和棋';
   else if (game.turn === 'player') {
-    if (game.playerColor === null) status = '先手：翻开任意一枚暗棋，它的颜色就是你的阵营';
-    else if (selected >= 0) status = `已选中「${pieceLabel(game.board[selected].type)}」，点击绿色高亮格移动`;
-    else status = '轮到你：翻一枚暗棋，或移动自己的棋子';
+    if (isLz && game.playerColor === null) status = '先手：翻开任意一枚暗棋，它的颜色就是你的阵营';
+    else if (selected >= 0 && selectedPiece) status = `已选中「${selectionLabel(selectedPiece)}」，点击绿色高亮格走棋`;
+    else status = turnPrompt;
   } else status = 'AI 思考中…';
 
   let lastMessage;
   if (mode === 'online') {
     const view = online.view;
-    lastMessage = view
-      ? (view.events || []).map((ev) => describeOnlineEvent(view, ev, onlineRole === 'player' ? onlineSeat : null)).filter(Boolean).join(' ')
-      : '';
+    if (!view) lastMessage = '';
+    else if (isLz) lastMessage = (view.events || []).map((ev) => describeOnlineEvent(view, ev, onlineRole === 'player' ? onlineSeat : null)).filter(Boolean).join(' ');
+    else {
+      const names = onlineRole === 'player' ? undefined : { player: '玩家A', ai: '玩家B' };
+      lastMessage = (game.events || []).map((ev) => describeGameEvent(effectiveGameId, game, ev, names)).filter(Boolean).join(' ');
+    }
   } else {
-    const messages = (game.events || []).map((ev) => describeEvent(game, ev)).filter(Boolean);
-    lastMessage = messages.join(' ');
+    lastMessage = (game.events || []).map((ev) => describeGameEvent(effectiveGameId, game, ev)).filter(Boolean).join(' ');
   }
 
-  const hidden = game.board.reduce((n, p) => n + (p && !p.revealed ? 1 : 0), 0);
+  const hidden = isLz ? game.board.reduce((n, p) => n + (p && !p.revealed ? 1 : 0), 0) : 0;
 
-  const cells = game.board.map((p, i) => {
+  const cells = !isLz ? [] : game.board.map((p, i) => {
     const isTarget = targets.has(i);
     const isSelected = selected === i;
     const isOwn = p && p.revealed && game.playerColor !== null && p.color === game.playerColor;
     const movableOwn = isOwn && p.type !== 'dilei' && p.type !== 'junqi';
-    const onlineCanAct = mode !== 'online' || (online.connection === 'open' && onlineRole === 'player' && online.status === 'playing');
     const canClick = !game.over && game.turn === 'player' && onlineCanAct && (isTarget || (p && !p.revealed) || movableOwn);
     const cls = 'gbs-cell' + (canClick ? ' gbs-clickable' : '') + (isSelected ? ' gbs-selected' : '') + (isTarget ? ' gbs-target' : '');
     let aria;
@@ -1116,7 +1472,7 @@ function GamePage() {
     }, kids);
   });
 
-  const colorName = (c) => (c === 'red' ? '红方' : c === 'black' ? '黑方' : '未定');
+  const colorName = (c) => (c === 'red' ? '红方' : c === 'black' ? '黑方' : c === 'white' ? '白方' : '未定');
   let playerColorText;
   let aiColorText;
   if (mode === 'online') {
@@ -1133,8 +1489,8 @@ function GamePage() {
       aiColorText = '未定';
     }
   } else {
-    playerColorText = game.playerColor ? (game.playerColor === 'red' ? '红方' : '黑方') : '未定（首翻决定）';
-    aiColorText = game.aiColor ? (game.aiColor === 'red' ? '红方' : '黑方') : '未定';
+    playerColorText = game.playerColor ? colorName(game.playerColor) : '未定（首翻决定）';
+    aiColorText = game.aiColor ? colorName(game.aiColor) : '未定';
   }
   const youLabel = mode === 'online' ? (onlineRole === 'player' ? '你的阵营' : '玩家 A') : '你的阵营';
   const oppLabel = mode === 'online' ? (onlineRole === 'player' ? '对手阵营' : '玩家 B') : 'AI 阵营';
@@ -1151,6 +1507,82 @@ function GamePage() {
     '--gbs-cell': cell + 'px',
     '--gbs-row': rowH + 'px',
   };
+
+  function renderGameTabs() {
+    return h('div', { className: 'gbs-gametabs', role: 'tablist', 'aria-label': '选择游戏' },
+      GAME_ORDER.map((gid) => {
+        const g = GAME_ADAPTERS[gid];
+        const active = effectiveGameId === gid;
+        return h('button', {
+          key: gid,
+          type: 'button',
+          role: 'tab',
+          'aria-selected': active ? 'true' : 'false',
+          className: 'gbs-gametab' + (active ? ' gbs-gametab-active' : ''),
+          onClick: () => chooseSoloGame(gid),
+        }, g.name);
+      }));
+  }
+
+  function renderXiangqiBoard() {
+    const w = cell * 9;
+    const hgt = cell * 10;
+    const buttons = game.board.map((p, i) => {
+      const r = Math.floor(i / 9);
+      const c = i % 9;
+      const isSel = selected === i;
+      const isTarget = targets.has(i);
+      const clickable = !game.over && game.turn === 'player' && onlineCanAct && (isTarget || (p && p.color === game.playerColor));
+      const cls = 'gbs-xq-cell' + (clickable ? ' gbs-xq-clickable' : '') + (isSel ? ' gbs-xq-selected' : '') + (isTarget ? ' gbs-xq-target' : '');
+      const kids = [];
+      if (p) {
+        kids.push(h('span', {
+          key: 'p',
+          className: 'gbs-xq-piece ' + (p.color === 'red' ? 'gbs-xq-red' : 'gbs-xq-black'),
+          style: { width: Math.round(cell * 0.84) + 'px', height: Math.round(cell * 0.84) + 'px', fontSize: Math.round(cell * 0.5) + 'px' },
+        }, xiangqiChar(p)));
+      } else if (isTarget) {
+        kids.push(h('span', { key: 'h', className: 'gbs-xq-hint', style: { width: Math.round(cell * 0.3) + 'px', height: Math.round(cell * 0.3) + 'px' } }));
+      }
+      return h('button', {
+        key: i,
+        type: 'button',
+        className: cls,
+        style: { left: Math.round((0.5 + c) * cell) + 'px', top: Math.round((0.5 + r) * cell) + 'px', width: Math.round(cell * 0.9) + 'px', height: Math.round(cell * 0.9) + 'px' },
+        'aria-label': p ? xiangqiPieceLabel(p) : '空位',
+        'aria-pressed': isSel ? true : undefined,
+        onClick: () => handleCell(i),
+      }, kids);
+    });
+    return h('div', { className: 'gbs-xq', style: { width: w + 'px', height: hgt + 'px' } }, XiangqiBackLines(), buttons);
+  }
+
+  function renderGomokuBoard() {
+    const side = cell * 15;
+    const buttons = game.board.map((p, i) => {
+      const r = Math.floor(i / 15);
+      const c = i % 15;
+      const clickable = !game.over && game.turn === 'player' && onlineCanAct && !p;
+      const cls = 'gbs-gm-cell' + (clickable ? ' gbs-gm-clickable' : '');
+      const kids = [];
+      if (p) {
+        kids.push(h('span', {
+          key: 's',
+          className: 'gbs-gm-stone ' + (p.color === 'black' ? 'gbs-gm-black' : 'gbs-gm-white'),
+          style: { width: Math.round(cell * 0.82) + 'px', height: Math.round(cell * 0.82) + 'px' },
+        }));
+      }
+      return h('button', {
+        key: i,
+        type: 'button',
+        className: cls,
+        style: { left: Math.round((0.5 + c) * cell) + 'px', top: Math.round((0.5 + r) * cell) + 'px', width: Math.round(cell * 0.9) + 'px', height: Math.round(cell * 0.9) + 'px' },
+        'aria-label': p ? (p.color === 'black' ? '黑子' : '白子') : (gomokuCoord(i) + ' 空位'),
+        onClick: () => handleCell(i),
+      }, kids);
+    });
+    return h('div', { className: 'gbs-gm', style: { width: side + 'px', height: side + 'px' } }, GomokuBackLines(), buttons);
+  }
 
   function roleColumn(side) {
     const role = roles[side];
@@ -1192,13 +1624,20 @@ function GamePage() {
       h('style', null, CSS),
       h('div', { className: 'gbs-inner' },
         h('header', { className: 'gbs-header' },
-          h('h1', { className: 'gbs-title' }, '工兵司令团', h('span', { className: 'gbs-subtitle' }, '联机对战 · 2 人下棋 + 2 人观战')),
+          h('h1', { className: 'gbs-title' }, '游戏盒子', h('span', { className: 'gbs-subtitle' }, '联机对战 · 2 人下棋 + 2 人观战')),
           h('div', { className: 'gbs-actions' },
             h('button', { className: 'gbs-btn', type: 'button', onClick: exitOnline }, '返回单机'))),
         h('div', { className: 'gbs-online-wrap' },
           h('div', { className: 'gbs-online-card' },
             h('h2', { className: 'gbs-online-title' }, '联机对战'),
-            h('div', { className: 'gbs-tips' }, '房主先手：先翻开的棋子颜色决定房主阵营，另一位玩家执另一色。房间最多 2 人下棋 + 2 人观战。'),
+            h('div', { className: 'gbs-field' }, h('span', null, '选择游戏（由房主决定，加入者自动跟随）'),
+              h('div', { className: 'gbs-gamepick' }, GAME_ORDER.map((gid) => {
+                const g = GAME_ADAPTERS[gid];
+                const active = lobbyGame === gid;
+                return h('button', { key: gid, type: 'button', className: 'gbs-gamepick-btn' + (active ? ' gbs-gamepick-active' : ''), onClick: () => setLobbyGame(gid) }, g.name);
+              }))),
+            h('div', { className: 'gbs-tips' }, (GAME_ADAPTERS[lobbyGame] || LUZHANQI).tagline + '。' + (lobbyGame === 'luzhanqi' ? '房主先手，首翻定色，暗棋信息只存在服务器。' : lobbyGame === 'xiangqi' ? '红方（房主）先手；走棋、将军与胜负由服务器判定。' : '黑方（房主）先手，双方轮流落子，五子连珠获胜。')),
+            h('div', { className: 'gbs-tips' }, '房间最多 2 人下棋 + 2 人观战；前两位加入的是下棋玩家，之后加入的自动成为观战者。'),
             h('label', { className: 'gbs-field' }, h('span', null, '联机服务器地址'),
               h('input', { className: 'gbs-input', type: 'text', value: lobbyServer, spellCheck: false, onChange: (e) => setLobbyServer(e.target.value), placeholder: 'ws://47.86.42.152 或 wss://你的域名' })),
             h('label', { className: 'gbs-field' }, h('span', null, '昵称（可选，最多 16 字）'),
@@ -1221,7 +1660,7 @@ function GamePage() {
       h('style', null, CSS),
       h('div', { className: 'gbs-inner' },
         h('header', { className: 'gbs-header' },
-          h('h1', { className: 'gbs-title' }, '工兵司令团', h('span', { className: 'gbs-subtitle' }, '联机对战 · 等待中')),
+          h('h1', { className: 'gbs-title' }, '游戏盒子', h('span', { className: 'gbs-subtitle' }, adapter.name + ' · 联机等待中')),
           h('div', { className: 'gbs-actions' },
             h('button', { className: 'gbs-btn', type: 'button', onClick: leaveRoomToLobby }, '返回大厅'),
             h('button', { className: 'gbs-btn', type: 'button', onClick: exitOnline }, '返回单机'))),
@@ -1229,6 +1668,7 @@ function GamePage() {
           h('div', { className: 'gbs-online-card' },
             h('h2', { className: 'gbs-online-title' }, room.role === 'player' && room.seat === 'A' ? '房间已创建，等待对手' : '正在进入房间'),
             h('div', { className: 'gbs-room-code' }, room.code),
+            h('div', { className: 'gbs-msg' }, '游戏：' + adapter.name + ' · ' + adapter.tagline),
             h('div', { className: 'gbs-tips' }, '把上面的房间码发给朋友，让他在「联机对战」里输入房间码加入；第二位玩家加入后对局立即开始。观战者也可以凭房间码进入观战（最多 2 位）。'),
             h('div', { className: 'gbs-msg' }, '连接：' + onlineConnLabel() + ' · 身份：' + seatText + ' · 对手：' + (online.presence && online.presence.B ? '已加入' : '等待加入…') + ' · 观战：' + (online.presence ? online.presence.spectators : 0) + '/2'),
             (online.error || lobbyError) ? h('div', { className: 'gbs-online-error' }, online.error || lobbyError) : null,
@@ -1244,13 +1684,14 @@ function GamePage() {
     h('style', null, CSS),
     h('div', { className: 'gbs-inner' },
       h('header', { className: 'gbs-header' },
-        h('h1', { className: 'gbs-title' }, '工兵司令团', h('span', { className: 'gbs-subtitle' }, mode === 'online' ? '联机对战 · 2 人下棋 / 2 人观战' : '军棋陆战棋 · 翻棋 · 人机对战')),
+        h('h1', { className: 'gbs-title' }, '游戏盒子', h('span', { className: 'gbs-subtitle' }, mode === 'online' ? (adapter.name + ' · 联机对战 · 2 人下棋 / 2 人观战') : (adapter.name + ' · ' + adapter.tagline))),
         h('div', { className: 'gbs-actions' },
           mode === 'solo'
             ? h('button', { className: 'gbs-btn gbs-btn-primary', type: 'button', onClick: newGame }, '新对局')
             : h('button', { className: 'gbs-btn', type: 'button', onClick: exitOnline }, '返回单机'),
           mode === 'solo' ? h('button', { className: 'gbs-btn', type: 'button', onClick: enterOnline }, '联机对战') : null,
           h('button', { className: 'gbs-btn', type: 'button', onClick: () => setShowRules(true) }, '规则说明'))),
+      mode === 'solo' ? renderGameTabs() : null,
       h('div', { className: 'gbs-status' },
         h('span', { className: game.over ? 'gbs-result' : 'gbs-turn' }, status),
         lastMessage ? h('span', { className: 'gbs-last' }, lastMessage) : null),
@@ -1259,23 +1700,25 @@ function GamePage() {
           h('div', { className: 'gbs-arena' },
             roleColumn('player'),
             h('div', { className: 'gbs-board-frame', ref: frameRef },
-              h('div', { className: 'gbs-board', style: { background: boardThemeCss(boardTheme) } },
-                h('div', { className: 'gbs-grid', style: gridStyle },
-                  h(BoardLines),
-                  cells.slice(0, 30),
-                  h('div', { key: 'band', className: 'gbs-band', style: { gridColumn: '1 / -1', height: band + 'px' } }),
-                  cells.slice(30)))),
+              h('div', { className: 'gbs-board' + (isXq ? ' gbs-board-xq' : isGm ? ' gbs-board-gm' : ''), style: { background: boardThemeCss(boardTheme) } },
+                isLz
+                  ? h('div', { className: 'gbs-grid', style: gridStyle },
+                    h(BoardLines),
+                    cells.slice(0, 30),
+                    h('div', { key: 'band', className: 'gbs-band', style: { gridColumn: '1 / -1', height: band + 'px' } }),
+                    cells.slice(30))
+                  : isXq ? renderXiangqiBoard() : renderGomokuBoard())),
             roleColumn('ai'))),
         h('aside', { className: 'gbs-side' },
           h('div', { className: 'gbs-card' },
-            h('div', { className: 'gbs-card-title' }, '对局'),
+            h('div', { className: 'gbs-card-title' }, '对局 · ' + adapter.name),
             h('div', { className: 'gbs-kv' }, h('span', null, youLabel), h('strong', null, playerColorText)),
             h('div', { className: 'gbs-kv' }, h('span', null, oppLabel), h('strong', null, aiColorText)),
-            h('div', { className: 'gbs-kv' }, h('span', null, '未翻暗棋'), h('strong', null, hidden + ' 枚')),
+            isLz ? h('div', { className: 'gbs-kv' }, h('span', null, '未翻暗棋'), h('strong', null, hidden + ' 枚')) : null,
             h('div', { className: 'gbs-kv' }, h('span', null, '回合数'), h('strong', null, String(game.ply)))),
           h('div', { className: 'gbs-card' },
             h('div', { className: 'gbs-card-title' }, '上一步'),
-            h('div', { className: 'gbs-msg' }, lastMessage || '新对局开始：先翻开一枚暗棋')),
+            h('div', { className: 'gbs-msg' }, lastMessage || (isLz ? '新对局开始：先翻开一枚暗棋' : isXq ? '新对局开始：红方先行' : '新对局开始：黑方先行'))),
           h('div', { className: 'gbs-card' },
             h('div', { className: 'gbs-card-title' }, '角色'),
             roleLine('player'),
@@ -1284,6 +1727,7 @@ function GamePage() {
           mode === 'online'
             ? h('div', { className: 'gbs-card' },
               h('div', { className: 'gbs-card-title' }, '联机房间'),
+              h('div', { className: 'gbs-kv' }, h('span', null, '游戏'), h('strong', null, adapter.name)),
               h('div', { className: 'gbs-kv' }, h('span', null, '房间码'), h('strong', null, onlineRoom.code)),
               h('div', { className: 'gbs-kv' }, h('span', null, '身份'), h('strong', null, onlineRole === 'player' ? ('玩家 ' + onlineSeat) : '观战者')),
               h('div', { className: 'gbs-kv' }, h('span', null, '连接'), h('strong', null, onlineConnLabel())),
@@ -1312,17 +1756,24 @@ function GamePage() {
               className: 'gbs-chip' + (boardTheme === theme.id ? ' gbs-chip-active' : ''),
               onClick: () => setBoardTheme(theme.id),
             }, theme.name)))),
-          h('div', { className: 'gbs-card' },
-            h('div', { className: 'gbs-card-title gbs-card-title-strong' }, '棋盘图例'),
-            h('div', { className: 'gbs-legend' }, LEGEND_ITEMS.map((row, idx) => h('div', { key: idx, className: 'gbs-legend-row' },
-              h('span', { className: 'gbs-lgi ' + row[0] }, row[1]),
-              h('span', { className: 'gbs-legend-text' }, h('b', null, row[2]), h('em', null, row[3])))))),
+          isLz
+            ? h('div', { className: 'gbs-card' },
+              h('div', { className: 'gbs-card-title gbs-card-title-strong' }, '棋盘图例'),
+              h('div', { className: 'gbs-legend' }, LEGEND_ITEMS.map((row, idx) => h('div', { key: idx, className: 'gbs-legend-row' },
+                h('span', { className: 'gbs-lgi ' + row[0] }, row[1]),
+                h('span', { className: 'gbs-legend-text' }, h('b', null, row[2]), h('em', null, row[3]))))))
+            : h('div', { className: 'gbs-card' },
+              h('div', { className: 'gbs-card-title' }, '玩法速览'),
+              isXq
+                ? h('div', { className: 'gbs-tips' }, '车：横竖任意步。马：走日，别马腿。炮：隔一子吃。相/象：走田，不过河。仕/士：九宫斜走。帅/将：九宫横竖一格，不可照面。兵/卒：过河可横走。红方先手；将死或无棋可走判负。')
+                : h('div', { className: 'gbs-tips' }, '15 路棋盘，黑先白后；横、竖、斜任意方向先连成 5 颗或以上同色棋子获胜。无禁手；棋盘下满无人连五判和棋。')),
           h('div', { className: 'gbs-card' },
             h('div', { className: 'gbs-card-title' }, '操作'),
             h('div', { className: 'gbs-tips' },
-              '点击暗棋翻开；点击己方已翻开的棋子选中，绿色高亮格为可走位置；再次点击该子取消。')),
+              isLz ? '点击暗棋翻开；点击己方已翻开的棋子选中，绿色高亮格为可走位置；再次点击该子取消。'
+                : isXq ? '点击己方棋子选中，绿色高亮格为可走位置；再次点击该子取消。' : '点击空交叉点落子；黑方先手，五子连珠即胜。')),
           mode === 'solo' && game.over ? h('button', { className: 'gbs-btn gbs-btn-primary gbs-btn-block', type: 'button', onClick: newGame }, '再来一局') : null)),
-    showRules ? h(RulesModal, { onClose: () => setShowRules(false) }) : null,
+    showRules ? h(RulesModal, { title: adapter.name, rules: adapter.rules, onClose: () => setShowRules(false) }) : null,
     showRoles ? h(RoleLibraryModal, {
       target: roleTarget,
       role: roles[roleTarget],
@@ -1351,7 +1802,7 @@ const clientPlugin = {
       name: 'sidebar.panellist',
       id: 'gongbing-siling',
       order: 40,
-      label: () => '工兵司令团',
+      label: () => '游戏盒子',
     }, GameIcon));
   },
 };

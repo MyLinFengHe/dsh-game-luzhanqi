@@ -72,6 +72,7 @@ function hubErrorStatus(code) {
   switch (code) {
     case 'ROOM_NOT_FOUND': return 404;
     case 'ROOM_FULL': return 409;
+    case 'INVALID_GAME': return 400;
     case 'SERVER_BUSY': return 503;
     default: return 400;
   }
@@ -118,7 +119,7 @@ export function createOnlineServer(options = {}) {
       if (req.method === 'POST' && url.pathname === '/api/rooms') {
         const body = await readJsonBody(req);
         if (body.error) { sendJson(res, body.error.status, errorBody(body.error.code, body.error.message)); return; }
-        const room = hub.createRoom({ nickname: body.value.nickname });
+        const room = hub.createRoom({ nickname: body.value.nickname, game: body.value.game });
         sendJson(res, 201, room);
         return;
       }

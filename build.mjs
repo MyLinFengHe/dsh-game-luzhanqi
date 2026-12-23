@@ -1,4 +1,4 @@
-// 打包：规则引擎 + AI + UI + 内嵌角色立绘（WebP data URL）→ 浏览器模块 client.js
+// 打包：规则引擎 + AI（工兵司令团 / 象棋 / 五子棋）+ 联机客户端 + UI + 内嵌角色立绘（WebP data URL）→ 浏览器模块 client.js
 // 无需任何构建期 npm 依赖，只需要 Node.js。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,7 +13,7 @@ const strip = (src) => src
   .replace(/^\s*export\s+(?=(async\s+)?(function|const|let|var|class)\b)/gm, '')
   .replace(/^\s*export\s*\{[^}]*\}\s*;?\s*$/gm, '');
 
-// 角色立绘（ApprenTice，CC BY-NC-SA 4.0）与棋盘背景（公有领域山水画 / CC0 木纹）压缩为 WebP 后内嵌，运行时不联网
+// 角色立绘（ApprenTice，CC BY-NC-SA 4.0）与棋盘背景（公有领域山水画 / CC0 木纹）压成 WebP 后内嵌，运行时不联网
 const readWebpDir = (rel) => {
   const dir = path.join(root, rel);
   const map = {};
@@ -32,6 +32,9 @@ const body = [
   assetsCode,
   strip(read('src/engine.js')),
   strip(read('src/ai.js')),
+  strip(read('src/luzhanqi.js')),
+  strip(read('src/xiangqi.js')),
+  strip(read('src/gomoku.js')),
   strip(read('src/online.js')),
   strip(read('src/ui.js')),
 ].join('\n\n');

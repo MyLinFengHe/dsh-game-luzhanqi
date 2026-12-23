@@ -156,7 +156,7 @@ test('初始渲染、翻牌定色与 AI 应手', () => {
   assert.ok(text2.includes('你的阵营是'), '首翻后应提示阵营：' + text2.slice(0, 200));
   assert.ok(text2.includes('AI 思考中'), '翻牌后轮到 AI');
   assert.ok(text2.includes('正在深度思考...'), 'AI 思考时角色气泡应显示思考文案');
-  assert.ok(harness.storage.has('gbs.game.v1'), '对局写入 localStorage');
+  assert.ok(harness.storage.has('gbs.game.v2.luzhanqi'), '对局写入 localStorage');
 
   // 执行 AI 的定时应手
   const pending = [...harness.timers.entries()].filter(([, t]) => !t.cleared && t.ms === 620);
@@ -186,14 +186,14 @@ test('规则按钮打开弹窗，关闭按钮收起', () => {
   open.props.onClick();
   tree = harness.render();
   const opened = textOf(tree);
-  assert.ok(opened.includes('规则（本作采用）'), '弹窗已显示');
+  assert.ok(opened.includes('规则 · 工兵司令团'), '弹窗已显示');
   assert.ok(opened.includes('山界') && opened.includes('铁路'), '规则包含棋盘标记说明');
 
   const close = findButton(tree, '关闭');
   assert.ok(close, '存在关闭按钮');
   close.props.onClick();
   tree = harness.render();
-  assert.ok(!textOf(tree).includes('规则（本作采用）'), '弹窗已关闭');
+  assert.ok(!textOf(tree).includes('规则 · 工兵司令团'), '弹窗已关闭');
 });
 
 test('棋盘背景：水墨宣纸 / 富春山居 / 千里江山 / 古木纹，切换并保存', () => {
@@ -381,6 +381,143 @@ test('AI 模型调用失败时自动退回内置策略并提示', async () => {
   assert.ok(!text.includes('AI 思考中'), '仍用内置策略完成 AI 应手');
 });
 
+test('游戏盒子：默认工兵司令团，可切换中国象棋/五子棋，单机对弈与存档保持', () => {
+  const harness = buildHarness();
+  const collect = (t, pred) => { const out = []; walk(t, (n) => { if (pred(n)) out.push(n); }); return out; };
+  const findButton = (t, label) => { const found = []; walk(t, (n) => { if (n.type === 'button' && textOf(n).includes(label)) found.push(n); }); return found[0]; };
+  const findTab = (t, name) => collect(t, (n) => n.type === 'button' && n.props.role === 'tab' && textOf(n) === name)[0];
+  const byClass = (t, cls) => collect(t, (n) => n.props && String(n.props.className || '').includes(cls));
+  let tree = harness.render();
+  assert.ok(textOf(tree).includes('游戏盒子'), '标题为游戏盒子');
+  assert.deepEqual(collect(tree, (n) => n.type === 'button' && n.props.role === 'tab').map((b) => textOf(b)), ['工兵司令团', '中国象棋', '五子棋']);
+  assert.equal(findTab(tree, '工兵司令团').props['aria-selected'], 'true', '默认选中工兵司令团');
+  assert.equal(byClass(tree, 'gbs-cell').length, 60);
+  assert.ok(textOf(tree).includes('工兵司令团 · 军棋陆战棋 · 翻棋'));
+
+  // 切换到中国象棋
+  findTab(tree, '中国象棋').props.onClick();
+  tree = harness.render();
+  assert.equal(findTab(tree, '中国象棋').props['aria-selected'], 'true');
+  assert.ok(textOf(tree).includes('中国象棋 · 楚河汉界 · 红先黑后'));
+  assert.ok(textOf(tree).includes('你 · Gemini · 常规') && textOf(tree).includes('AI · DeepSeek · 常规'), '角色选择保持');
+  assert.ok(findButton(tree, '打开角色库') && findButton(tree, '选择 AI 模型') && textOf(tree).includes('棋盘背景'), '角色库/模型选择/背景保持');
+  let xqCells = byClass(tree, 'gbs-xq-cell');
+  assert.equal(xqCells.length, 90, '象棋 9×10 个交叉点');
+  assert.equal(xqCells.filter((b) => String(b.props['aria-label']).startsWith('红')).length, 16);
+  assert.equal(xqCells.filter((b) => String(b.props['aria-label']).startsWith('黑')).length, 16);
+  assert.equal(harness.storage.get('gbs.gameId.v1'), 'xiangqi');
+  assert.ok(harness.storage.has('gbs.game.v2.xiangqi'));
+
+  // 红兵前进一格（选中 → 高亮格 → 落子），AI 应手
+  xqCells.find((b) => b.props['aria-label'] === '红兵').props.onClick();
+  tree = harness.render();
+  assert.ok(textOf(tree).includes('已选中「兵」'), '选中红兵');
+  const xqTargets = byClass(tree, 'gbs-xq-target');
+  assert.equal(xqTargets.length, 1, '开局红兵只能向前一步');
+  xqTargets[0].props.onClick();
+  tree = harness.render();
+  assert.ok(textOf(tree).includes('AI 思考中'), '红方走完后 AI 思考');
+  let pending = [...harness.timers.entries()].filter(([, t]) => !t.cleared && t.ms === 620).pop();
+  assert.ok(pending, 'AI 已排程');
+  pending[1].fn();
+  tree = harness.render();
+  assert.ok(textOf(tree).includes('轮到你'), 'AI 应手后轮到玩家');
+  assert.equal(JSON.parse(harness.storage.get('gbs.game.v2.xiangqi')).game.ply, 2, '象棋 AI 应手完成');
+
+  // 切换到五子棋
+  findTab(tree, '五子棋').props.onClick();
+  tree = harness.render();
+  assert.ok(textOf(tree).includes('五子棋 · 15 路棋盘 · 五子连珠'));
+  assert.ok(textOf(tree).includes('你 · Gemini · 常规') && findButton(tree, '选择 AI 模型'), '五子棋保持角色/模型');
+  assert.equal(byClass(tree, 'gbs-gm-cell').length, 225, '五子棋 15×15 个交叉点');
+  assert.equal(byClass(tree, 'gbs-gm-stone').length, 0);
+  assert.equal(harness.storage.get('gbs.gameId.v1'), 'gomoku');
+  byClass(tree, 'gbs-gm-cell').find((b) => b.props['aria-label'] === 'H8 空位').props.onClick();
+  tree = harness.render();
+  assert.ok(textOf(tree).includes('AI 思考中'));
+  assert.equal(byClass(tree, 'gbs-gm-black').length, 1, '玩家落下一颗黑子');
+  pending = [...harness.timers.entries()].filter(([, t]) => !t.cleared && t.ms === 620).pop();
+  assert.ok(pending, 'AI 已排程（五子棋）');
+  pending[1].fn();
+  tree = harness.render();
+  assert.ok(textOf(tree).includes('轮到你'));
+  assert.equal(byClass(tree, 'gbs-gm-white').length, 1, 'AI 落下一颗白子');
+  assert.equal(JSON.parse(harness.storage.get('gbs.game.v2.gomoku')).game.ply, 2, '五子棋 AI 应手完成');
+
+  // 切回工兵司令团：旧存档还在
+  findTab(tree, '工兵司令团').props.onClick();
+  tree = harness.render();
+  assert.equal(byClass(tree, 'gbs-cell').length, 60, '切回后仍是工兵司令团 60 格');
+  assert.equal(byClass(tree, 'gbs-cell').filter((b) => b.props['aria-label'] === '暗棋').length, 50);
+  assert.equal(harness.storage.get('gbs.gameId.v1'), 'luzhanqi');
+});
+
+test('游戏盒子：象棋与五子棋沿用 AI 模型选择，提示词按各自规则生成', async () => {
+  const calls = [];
+  const fetchMock = async (url, init) => {
+    const u = String(url);
+    const body = init && init.body ? JSON.parse(init.body) : null;
+    calls.push({ url: u, method: (init && init.method) || 'GET', body });
+    if (u.includes('/gongbing-siling/models')) {
+      return { ok: true, status: 200, json: async () => ({ providers: [{ id: 'deepseek-account', name: 'DeepSeek' }], models: [{ provider: 'deepseek-account', providerName: 'DeepSeek', id: 'deepseek-flash', name: 'DeepSeek Flash' }], errors: [] }) };
+    }
+    if (u.includes('/gongbing-siling/ai-move')) return { ok: true, status: 200, json: async () => ({ text: '{"action": 0}' }) };
+    throw new Error('unexpected fetch: ' + u);
+  };
+  const harness = buildHarness({ fetch: fetchMock });
+  const collect = (t, pred) => { const out = []; walk(t, (n) => { if (pred(n)) out.push(n); }); return out; };
+  const findButton = (t, label) => { const found = []; walk(t, (n) => { if (n.type === 'button' && textOf(n).includes(label)) found.push(n); }); return found[0]; };
+  const findTab = (t, name) => collect(t, (n) => n.type === 'button' && n.props.role === 'tab' && textOf(n) === name)[0];
+  const byClass = (t, cls) => collect(t, (n) => n.props && String(n.props.className || '').includes(cls));
+  const nextAiTimer = () => [...harness.timers.entries()].filter(([, t]) => !t.cleared && t.ms === 620).pop();
+
+  let tree = harness.render();
+  findTab(tree, '中国象棋').props.onClick();
+  tree = harness.render();
+  findButton(tree, '选择 AI 模型').props.onClick();
+  tree = harness.render();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  tree = harness.render();
+  findButton(tree, 'DeepSeek Flash').props.onClick();
+  tree = harness.render();
+  assert.ok(textOf(tree).includes('DeepSeek · DeepSeek Flash'), '象棋沿用模型选择');
+
+  byClass(tree, 'gbs-xq-cell').find((b) => b.props['aria-label'] === '红兵').props.onClick();
+  tree = harness.render();
+  byClass(tree, 'gbs-xq-target')[0].props.onClick();
+  tree = harness.render();
+  let pending = nextAiTimer();
+  assert.ok(pending, '象棋模型应手已排程');
+  await pending[1].fn();
+  tree = harness.render();
+  let moveCall = calls.filter((c) => c.url.includes('/gongbing-siling/ai-move')).pop();
+  assert.ok(moveCall, '象棋 AI 走棋调用 Host 模型代理');
+  assert.equal(moveCall.body.provider, 'deepseek-account');
+  assert.equal(moveCall.body.model, 'deepseek-flash');
+  const xqPrompt = String(moveCall.body.prompt);
+  assert.ok(xqPrompt.includes('中国象棋') && xqPrompt.includes('合法动作共'), '象棋提示词');
+  assert.ok(xqPrompt.includes('帅') && xqPrompt.includes('将') && xqPrompt.includes('r0'));
+  assert.equal(JSON.parse(harness.storage.get('gbs.game.v2.xiangqi')).game.ply, 2, '象棋模型着法已执行');
+  assert.ok(!textOf(tree).includes('AI 思考中'));
+
+  findTab(tree, '五子棋').props.onClick();
+  tree = harness.render();
+  assert.ok(textOf(tree).includes('DeepSeek · DeepSeek Flash'), '五子棋沿用同一模型选择');
+  byClass(tree, 'gbs-gm-cell').find((b) => b.props['aria-label'] === 'H8 空位').props.onClick();
+  tree = harness.render();
+  pending = nextAiTimer();
+  assert.ok(pending, '五子棋模型应手已排程');
+  await pending[1].fn();
+  tree = harness.render();
+  moveCall = calls.filter((c) => c.url.includes('/gongbing-siling/ai-move')).pop();
+  assert.ok(moveCall);
+  const gmPrompt = String(moveCall.body.prompt);
+  assert.ok(gmPrompt.includes('五子棋') && gmPrompt.includes('合法落点共') && gmPrompt.includes('A1'), '五子棋提示词');
+  assert.ok(gmPrompt.includes('●') && gmPrompt.includes('○'), '五子棋棋盘记号');
+  assert.equal(JSON.parse(harness.storage.get('gbs.game.v2.gomoku')).game.ply, 2, '五子棋模型着法已执行');
+  assert.ok(!textOf(tree).includes('AI 思考中'));
+});
+
 test('联机端到端：玩家 A/B 通过真实联机服务器走棋，观战者只读，暗棋保持隐藏', async () => {
   assert.equal(typeof WebSocket, 'function', '需要 Node 22 的内置 WebSocket');
   const app = createOnlineServer({});
@@ -489,6 +626,165 @@ test('联机端到端：玩家 A/B 通过真实联机服务器走棋，观战者
     assert.ok(textOf(tc).includes('观战者'), 'C 的侧栏显示观战者');
     assert.equal(cellButtons(tc).filter((b) => String(b.props.className || '').includes('gbs-clickable')).length, 0, '观战者不能操作');
     assert.equal(hiddenCells(tc).length, 48, '观战者看到与玩家相同的公开局面');
+
+    await app.close();
+  } catch (err) {
+    try { await app.close(); } catch (_err) { /* ignore */ }
+    throw err;
+  }
+});
+
+test('游戏盒子联机端到端：房主可选五子棋/中国象棋，加入者跟随房主游戏，观战只读', async () => {
+  assert.equal(typeof WebSocket, 'function');
+  const app = createOnlineServer({});
+  const addr = await app.listen(0, '127.0.0.1');
+  const wsBase = `ws://127.0.0.1:${addr.port}`;
+  const makeHarness = () => buildHarness({ fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, URL: globalThis.URL });
+  const collect = (t, pred) => { const out = []; walk(t, (n) => { if (pred(n)) out.push(n); }); return out; };
+  const findButtonExact = (t, label) => collect(t, (n) => n.type === 'button' && textOf(n).trim() === label)[0];
+  const findInput = (t, placeholderPart) => collect(t, (n) => n.type === 'input' && String(n.props.placeholder || '').includes(placeholderPart))[0];
+  const setInput = (h, placeholderPart, value) => {
+    const input = findInput(h.render(), placeholderPart);
+    assert.ok(input, '找不到输入框：' + placeholderPart);
+    input.props.onChange({ target: { value } });
+    return h.render();
+  };
+  const click = (h, label) => {
+    const btn = findButtonExact(h.render(), label);
+    assert.ok(btn, '找不到按钮：' + label);
+    btn.props.onClick();
+    return h.render();
+  };
+  const byClass = (t, cls) => collect(t, (n) => n.props && String(n.props.className || '').includes(cls));
+  const waitFor = async (fn, label, ms = 8000) => {
+    const start = Date.now();
+    for (;;) {
+      const value = fn();
+      if (value) return value;
+      if (Date.now() - start > ms) throw new Error('等待超时：' + label);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  const readCode = (h) => {
+    const node = collect(h.render(), (n) => n.props && n.props.className === 'gbs-room-code')[0];
+    if (!node) return null;
+    const c = textOf(node).replace(/\s+/g, '').trim();
+    return c.length === 6 ? c : null;
+  };
+  try {
+    // ================= 五子棋 =================
+    const ha = makeHarness();
+    ha.render();
+    click(ha, '联机对战');
+    click(ha, '五子棋');
+    assert.ok(textOf(ha.render()).includes('15 路棋盘 · 五子连珠'), '大厅选择五子棋后显示对应规则摘要');
+    setInput(ha, 'ws://', wsBase);
+    click(ha, '创建房间');
+    const gmCode = await waitFor(() => readCode(ha), '五子棋房主拿到房间码');
+    await waitFor(() => textOf(ha.render()).includes('已连接') && textOf(ha.render()).includes('五子棋'), '五子棋房主连接并显示游戏');
+    const hb = makeHarness();
+    hb.render();
+    click(hb, '联机对战');
+    setInput(hb, 'ws://', wsBase);
+    setInput(hb, '输入 6 位房间码', gmCode);
+    click(hb, '加入房间');
+    await waitFor(() => {
+      const t = hb.render();
+      return byClass(t, 'gbs-gm-cell').length === 225 && textOf(t).includes('等待对手走棋');
+    }, 'B 自动跟随五子棋并进入棋盘');
+    await waitFor(() => {
+      const t = ha.render();
+      return byClass(t, 'gbs-gm-cell').length === 225 && textOf(t).includes('轮到你');
+    }, 'A 收到五子棋开局');
+    assert.equal(byClass(ha.render(), 'gbs-gm-stone').length, 0);
+
+    // A 黑子在 H8（中心）
+    byClass(ha.render(), 'gbs-gm-cell').find((b) => b.props['aria-label'] === 'H8 空位').props.onClick();
+    ha.render();
+    await waitFor(() => textOf(hb.render()).includes('轮到你') && byClass(hb.render(), 'gbs-gm-stone').length === 1, 'B 收到 A 的落子并轮到自己');
+    assert.equal(byClass(hb.render(), 'gbs-gm-black').length, 1);
+    // B 白子在 H9
+    byClass(hb.render(), 'gbs-gm-cell').find((b) => b.props['aria-label'] === 'H9 空位').props.onClick();
+    hb.render();
+    await waitFor(() => {
+      const t = ha.render();
+      return textOf(t).includes('轮到你') && byClass(t, 'gbs-gm-stone').length === 2;
+    }, 'A 收到 B 的落子');
+    assert.equal(byClass(ha.render(), 'gbs-gm-black').length, 1);
+    assert.equal(byClass(ha.render(), 'gbs-gm-white').length, 1);
+    // C 观战
+    const hc = makeHarness();
+    hc.render();
+    click(hc, '联机对战');
+    setInput(hc, 'ws://', wsBase);
+    setInput(hc, '输入 6 位房间码', gmCode);
+    click(hc, '加入房间');
+    await waitFor(() => {
+      const t = hc.render();
+      return textOf(t).includes('观战中') && byClass(t, 'gbs-gm-cell').length === 225 && byClass(t, 'gbs-gm-stone').length === 2;
+    }, 'C 自动跟随五子棋进入观战');
+    assert.equal(byClass(hc.render(), 'gbs-gm-clickable').length, 0, '五子棋观战者不能落子');
+    assert.ok(textOf(hc.render()).includes('观战者') && textOf(hc.render()).includes('五子棋'));
+
+    // ================= 中国象棋 =================
+    const ha2 = makeHarness();
+    ha2.render();
+    click(ha2, '联机对战');
+    click(ha2, '中国象棋');
+    setInput(ha2, 'ws://', wsBase);
+    click(ha2, '创建房间');
+    const xqCode = await waitFor(() => readCode(ha2), '象棋房主拿到房间码');
+    await waitFor(() => textOf(ha2.render()).includes('已连接') && textOf(ha2.render()).includes('中国象棋'), '象棋房主连接并显示游戏');
+    const hb2 = makeHarness();
+    hb2.render();
+    click(hb2, '联机对战');
+    setInput(hb2, 'ws://', wsBase);
+    setInput(hb2, '输入 6 位房间码', xqCode);
+    click(hb2, '加入房间');
+    await waitFor(() => {
+      const t = hb2.render();
+      return byClass(t, 'gbs-xq-cell').length === 90 && textOf(t).includes('等待对手走棋');
+    }, 'B 自动跟随中国象棋并进入棋盘');
+    await waitFor(() => {
+      const t = ha2.render();
+      return byClass(t, 'gbs-xq-cell').length === 90 && textOf(t).includes('轮到你');
+    }, 'A 收到象棋开局');
+    assert.equal(byClass(ha2.render(), 'gbs-xq-cell').filter((b) => String(b.props['aria-label']).startsWith('红')).length, 16);
+
+    // A 红兵从 r6c0 前进到 r5c0
+    byClass(ha2.render(), 'gbs-xq-cell').find((b) => b.props['aria-label'] === '红兵').props.onClick();
+    ha2.render();
+    let targets = byClass(ha2.render(), 'gbs-xq-target');
+    assert.equal(targets.length, 1, '联机象棋：红兵只有一个前进口');
+    targets[0].props.onClick();
+    ha2.render();
+    await waitFor(() => textOf(hb2.render()).includes('轮到你') && byClass(hb2.render(), 'gbs-xq-cell').length === 90, 'B 收到红兵前进并轮到自己');
+    // B 黑卒从 r3c0 前进到 r4c0
+    byClass(hb2.render(), 'gbs-xq-cell').find((b) => b.props['aria-label'] === '黑卒').props.onClick();
+    hb2.render();
+    targets = byClass(hb2.render(), 'gbs-xq-target');
+    assert.equal(targets.length, 1, '联机象棋：黑卒只有一个前进口');
+    targets[0].props.onClick();
+    hb2.render();
+    await waitFor(() => {
+      const t = ha2.render();
+      return textOf(t).includes('轮到你') && byClass(t, 'gbs-xq-cell').length === 90;
+    }, 'A 收到黑卒前进并轮到自己');
+    await waitFor(() => textOf(ha2.render()).includes('对手的「卒」') && textOf(ha2.render()).includes('r4c0'), 'A 的上一步显示 B 的卒走到 r4c0');
+
+    // C 观战象棋
+    const hc2 = makeHarness();
+    hc2.render();
+    click(hc2, '联机对战');
+    setInput(hc2, 'ws://', wsBase);
+    setInput(hc2, '输入 6 位房间码', xqCode);
+    click(hc2, '加入房间');
+    await waitFor(() => {
+      const t = hc2.render();
+      return textOf(t).includes('观战中') && byClass(t, 'gbs-xq-cell').length === 90;
+    }, 'C 自动跟随中国象棋进入观战');
+    assert.equal(byClass(hc2.render(), 'gbs-xq-clickable').length, 0, '象棋观战者不能操作');
+    assert.ok(textOf(hc2.render()).includes('观战者') && textOf(hc2.render()).includes('中国象棋'));
 
     await app.close();
   } catch (err) {

@@ -3,7 +3,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createGame, legalActions, applyAction } from '../src/engine.js';
+import { GAMES, DEFAULT_GAME } from './games.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 6;
@@ -49,29 +49,15 @@ function rematchOf(room) {
   return { A: room.rematchVotes.has('A'), B: room.rematchVotes.has('B') };
 }
 
-/**
- * Public, secret-free view of the authoritative state.
- * Hidden cells carry only `{ revealed: false }` — never their color or type.
- */
+/** Back-compat export used by older tests: public view of a Luzhanqi state. */
 export function toPublicView(state) {
-  return {
-    board: state.board.map((p) => {
-      if (!p) return null;
-      if (p.revealed) return { type: p.type, color: p.color, revealed: true };
-      return { revealed: false };
-    }),
-    turnSeat: state.turn === 'player' ? 'A' : 'B',
-    colors: { A: state.playerColor || null, B: state.aiColor || null },
-    ply: state.ply,
-    over: state.over,
-    winner: state.winner === 'player' ? 'A' : state.winner === 'ai' ? 'B' : null,
-    events: Array.isArray(state.events) ? state.events.map((ev) => ({ ...ev })) : [],
-  };
+  return GAMES.luzhanqi.toView(state);
 }
 
 function sameAction(a, b) {
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
   if (a.type !== b.type) return false;
+  if (a.type === 'place') return a.index === b.index;
   if (a.type === 'flip') return a.index === b.index;
   if (a.type === 'move') return a.from === b.from && a.to === b.to;
   return false;
@@ -106,6 +92,7 @@ export class RoomHub {
           updatedAt: saved.updatedAt || Date.now(),
           status: saved.status || 'waiting',
           version: saved.version || 0,
+          gameId: GAMES[saved.gameId] ? saved.gameId : DEFAULT_GAME,
           game: saved.game || null,
           seats: {},
           spectators: new Map(),
@@ -141,6 +128,7 @@ export class RoomHub {
           updatedAt: r.updatedAt,
           status: r.status,
           version: r.version,
+          gameId: r.gameId,
           game: r.game,
           rematchVotes: [...r.rematchVotes],
           seats: {
@@ -182,23 +170,30 @@ export class RoomHub {
       type: 'welcome',
       code: room.code,
       roomId: room.id,
+      game: room.gameId,
       role,
       seat,
       status: room.status,
       version: room.version,
-      view: room.game ? toPublicView(room.game) : null,
+      view: room.game ? this.viewOf(room) : null,
       presence: this.presenceOf(room),
       rematch: rematchOf(room),
       you: { nickname },
     };
   }
 
+  viewOf(room) {
+    const adapter = GAMES[room.gameId] || GAMES[DEFAULT_GAME];
+    return adapter.toView(room.game);
+  }
+
   stateMessage(room) {
     return {
       type: 'state',
+      game: room.gameId,
       status: room.status,
       version: room.version,
-      view: room.game ? toPublicView(room.game) : null,
+      view: room.game ? this.viewOf(room) : null,
       rematch: rematchOf(room),
     };
   }
@@ -241,7 +236,9 @@ export class RoomHub {
   }
 
   // ---------- REST actions ----------
-  createRoom({ nickname } = {}) {
+  createRoom({ nickname, game } = {}) {
+    if (game !== undefined && game !== null && !GAMES[game]) throw new HubError('INVALID_GAME', '不支持的游戏类型');
+    const gameId = game && GAMES[game] ? game : DEFAULT_GAME;
     const now = Date.now();
     const code = this.newCode();
     const token = randomToken();
@@ -254,6 +251,7 @@ export class RoomHub {
       updatedAt: now,
       status: 'waiting',
       version: 0,
+      gameId,
       game: null,
       seats: { A: { tokenHash, nickname: nick, connected: false } },
       spectators: new Map(),
@@ -263,7 +261,7 @@ export class RoomHub {
     this.rooms.set(code, room);
     this.sessions.set(tokenHash, { roomCode: code, role: 'player', seat: 'A' });
     this.persist();
-    return { roomId: room.id, code, seat: 'A', role: 'player', token, nickname: nick, status: room.status };
+    return { roomId: room.id, code, seat: 'A', role: 'player', token, nickname: nick, status: room.status, game: gameId };
   }
 
   joinRoom({ code, nickname } = {}) {
@@ -277,7 +275,7 @@ export class RoomHub {
       const tokenHash = hashCode(token);
       const nick = cleanNickname(nickname, '玩家B');
       room.seats.B = { tokenHash, nickname: nick, connected: false };
-      room.game = createGame(newSeed());
+      room.game = (GAMES[room.gameId] || GAMES[DEFAULT_GAME]).createGame(newSeed());
       room.status = 'playing';
       room.version += 1;
       room.rematchVotes.clear();
@@ -286,7 +284,7 @@ export class RoomHub {
       this.persist();
       this.broadcastState(room);
       this.broadcastPresence(room);
-      return { roomId: room.id, code: c, seat: 'B', role: 'player', token, nickname: nick, status: room.status };
+      return { roomId: room.id, code: c, seat: 'B', role: 'player', token, nickname: nick, status: room.status, game: room.gameId };
     }
     // Both seats taken -> spectator if a slot is free.
     if (room.spectators.size >= MAX_SPECTATORS) throw new HubError('ROOM_FULL', '房间已满（2 人下棋 + 2 人观战）');
@@ -299,7 +297,7 @@ export class RoomHub {
     room.updatedAt = now;
     this.persist();
     this.broadcastPresence(room);
-    return { roomId: room.id, code: c, seat: null, role: 'spectator', token, nickname: nick, status: room.status };
+    return { roomId: room.id, code: c, seat: null, role: 'spectator', token, nickname: nick, status: room.status, game: room.gameId };
   }
 
   // ---------- WebSocket authentication ----------
@@ -466,14 +464,15 @@ export class RoomHub {
       return;
     }
     const action = msg.action;
-    const legal = legalActions(room.game, side);
+    const adapter = GAMES[room.gameId] || GAMES[DEFAULT_GAME];
+    const legal = adapter.legalActions(room.game, side);
     if (!legal.some((a) => sameAction(a, action))) {
       fail('ILLEGAL_ACTION', '这个动作不合法');
       return;
     }
     let next;
     try {
-      next = applyAction(room.game, action);
+      next = adapter.applyAction(room.game, action);
     } catch (_err) {
       fail('ILLEGAL_ACTION', '这个动作不合法');
       return;
@@ -514,7 +513,7 @@ export class RoomHub {
     if (room.status !== 'finished' || !room.game) return;
     room.rematchVotes.add(binding.seat);
     if (room.seats.A && room.seats.B && room.rematchVotes.has('A') && room.rematchVotes.has('B')) {
-      room.game = createGame(newSeed());
+      room.game = (GAMES[room.gameId] || GAMES[DEFAULT_GAME]).createGame(newSeed());
       room.status = 'playing';
       room.version += 1;
       room.rematchVotes.clear();

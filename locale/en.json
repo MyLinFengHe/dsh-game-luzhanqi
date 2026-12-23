@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Engineer Commander",
-    "description": "Single-player Luzhanqi flip chess: reveal to choose sides, capture, clear mines, and take the flag. Uses a built-in heuristic AI by default and can play with a model already configured in DSH. Includes AI-girl portraits and four board backgrounds.",
+    "title": "Game Box · Engineer Commander",
+    "description": "A DSH game box with three games: Engineer Commander (Luzhanqi flip chess, default), Chinese Chess (Xiangqi) and Gomoku. Solo vs. built-in heuristic AI or a model configured in DSH, online rooms for 2 players plus up to 2 spectators, shared AI-girl portraits, four board backgrounds and rules per game.",
     "detail": "docs/DETAIL.md"
   }
 }

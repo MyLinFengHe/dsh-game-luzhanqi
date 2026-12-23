@@ -43,6 +43,7 @@ function normalizeOnlineRoom(raw) {
     serverUrl: raw.serverUrl,
     roomId: typeof raw.roomId === 'string' ? raw.roomId : '',
     code: raw.code,
+    game: typeof raw.game === 'string' && raw.game ? raw.game : 'luzhanqi',
     role,
     seat,
     token: raw.token,
@@ -109,13 +110,14 @@ class OnlineClient {
     try { this.onEvent(evt); } catch (_err) { /* ignore */ }
   }
 
-  async createRoom(serverInput, nickname) {
+  async createRoom(serverInput, nickname, game) {
     const urls = onlineUrls(serverInput);
     if (!urls) throw new Error('联机服务器地址格式不正确');
-    const data = await onlinePostJson(urls.httpBase + '/api/rooms', { nickname: nickname || '' });
+    const gameId = typeof game === 'string' && game ? game : 'luzhanqi';
+    const data = await onlinePostJson(urls.httpBase + '/api/rooms', { nickname: nickname || '', game: gameId });
     const room = normalizeOnlineRoom({
       serverUrl: String(serverInput == null ? '' : serverInput).trim() || DEFAULT_ONLINE_SERVER,
-      roomId: data.roomId, code: data.code, role: data.role, seat: data.seat, token: data.token, nickname: data.nickname,
+      roomId: data.roomId, code: data.code, game: data.game || gameId, role: data.role, seat: data.seat, token: data.token, nickname: data.nickname,
     });
     if (!room) throw new Error('创建房间的返回数据不完整');
     this.startRoom(room);
@@ -130,7 +132,7 @@ class OnlineClient {
     const data = await onlinePostJson(urls.httpBase + '/api/rooms/join', { code: normalized, nickname: nickname || '' });
     const room = normalizeOnlineRoom({
       serverUrl: String(serverInput == null ? '' : serverInput).trim() || DEFAULT_ONLINE_SERVER,
-      roomId: data.roomId, code: data.code, role: data.role, seat: data.seat, token: data.token, nickname: data.nickname,
+      roomId: data.roomId, code: data.code, game: data.game || 'luzhanqi', role: data.role, seat: data.seat, token: data.token, nickname: data.nickname,
     });
     if (!room) throw new Error('加入房间的返回数据不完整');
     this.startRoom(room);
@@ -299,9 +301,12 @@ function reduceOnlineEvent(prev, evt) {
       if (evt.status === 'reconnecting') next.error = '';
       return next;
     }
-    case 'welcome':
+    case 'welcome': {
+      const room = prev.room && typeof evt.game === 'string' && evt.game && prev.room.game !== evt.game
+        ? { ...prev.room, game: evt.game } : prev.room;
       return {
         ...prev,
+        room,
         connection: 'open',
         error: '',
         status: (typeof evt.status === 'string' ? evt.status : prev.status) || prev.status,
@@ -310,14 +315,19 @@ function reduceOnlineEvent(prev, evt) {
         presence: evt.presence && typeof evt.presence === 'object' ? evt.presence : prev.presence,
         rematch: evt.rematch && typeof evt.rematch === 'object' ? evt.rematch : prev.rematch,
       };
-    case 'state':
+    }
+    case 'state': {
+      const room = prev.room && typeof evt.game === 'string' && evt.game && prev.room.game !== evt.game
+        ? { ...prev.room, game: evt.game } : prev.room;
       return {
         ...prev,
+        room,
         status: (typeof evt.status === 'string' ? evt.status : prev.status) || prev.status,
         version: typeof evt.version === 'number' ? evt.version : prev.version,
         view: evt.view === undefined ? prev.view : evt.view,
         rematch: evt.rematch && typeof evt.rematch === 'object' ? evt.rematch : prev.rematch,
       };
+    }
     case 'presence':
       return {
         ...prev,

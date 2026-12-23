@@ -1,8 +1,8 @@
 {
   "name": "dsh-game-luzhanqi",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
-  "description": "工兵司令团：军棋陆战棋翻棋，单机人机对战；内置启发式 AI，可选 DSH 已配置的模型走棋，含 AI 娘角色库与多套棋盘背景。",
+  "description": "游戏盒子：默认工兵司令团（军棋陆战棋翻棋），另含中国象棋、五子棋；单机人机对战 / 联机 2 人 + 2 人观战；内置启发式 AI，可选 DSH 已配置的模型走棋，共用 AI 娘角色库与多套棋盘背景。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -34,6 +34,10 @@
     "dsh-plugin",
     "luzhanqi",
     "junqi",
+    "xiangqi",
+    "gomoku",
+    "board-game",
+    "game-box",
     "game"
   ],
   "dsh": {

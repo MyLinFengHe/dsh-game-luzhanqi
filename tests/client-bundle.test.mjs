@@ -40,7 +40,7 @@ test('client.js 加载、注册侧栏入口与主面板，并渲染图标', () =
   assert.equal(typeof main.component, 'function');
   assert.ok(side, '注册了 sidebar.panellist 入口');
   assert.equal(side.options.id, 'gongbing-siling');
-  assert.equal(side.options.label(), '工兵司令团');
+  assert.equal(side.options.label(), '游戏盒子');
   assert.equal(typeof side.component, 'function');
 
   const icon = side.component({ size: 18, active: false });

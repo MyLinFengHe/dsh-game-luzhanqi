@@ -1,5 +1,5 @@
 /**
- * Host half of 工兵司令团.
+ * Host half of the 游戏盒子 plugin (工兵司令团 / 中国象棋 / 五子棋).
  *
  * Two guarded HTTP routes for the browser game:
  *   GET  /gongbing-siling/models   — DSH's current provider/model catalog (no credentials exposed)
