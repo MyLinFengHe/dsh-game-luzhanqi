@@ -69,6 +69,9 @@ test('在线服务器：2 人 + 2 观战、隐藏信息脱敏、断线重连', a
   try {
     const health = await (await fetch(base + '/health')).json();
     assert.equal(health.ok, true);
+    const badGame = await api(base, '/api/rooms', { nickname: '甲', game: 'chess' });
+    assert.equal(badGame.status, 400);
+    assert.equal(badGame.data.error.code, 'INVALID_GAME');
 
     // A creates the room
     const created = await api(base, '/api/rooms', { nickname: '甲' });

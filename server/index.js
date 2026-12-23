@@ -119,8 +119,16 @@ export function createOnlineServer(options = {}) {
       if (req.method === 'POST' && url.pathname === '/api/rooms') {
         const body = await readJsonBody(req);
         if (body.error) { sendJson(res, body.error.status, errorBody(body.error.code, body.error.message)); return; }
-        const room = hub.createRoom({ nickname: body.value.nickname, game: body.value.game });
-        sendJson(res, 201, room);
+        try {
+          const room = hub.createRoom({ nickname: body.value.nickname, game: body.value.game });
+          sendJson(res, 201, room);
+        } catch (err) {
+          if (err instanceof HubError) {
+            sendJson(res, hubErrorStatus(err.code), errorBody(err.code, err.message));
+            return;
+          }
+          throw err;
+        }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/rooms/join') {
